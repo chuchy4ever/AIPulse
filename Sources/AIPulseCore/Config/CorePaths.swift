@@ -30,8 +30,4 @@ public enum CorePaths {
     public static var signedInFile: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/aipulse/.signed-in-at")
     }
-
-    public static var tokenReminderMarker: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/aipulse/.token-reminder")
-    }
 }

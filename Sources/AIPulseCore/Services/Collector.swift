@@ -165,7 +165,9 @@ public actor Collector {
             errors.append(ReportError(source: "status.openai", message: "unavailable"))
         }
 
-        let claudeAuthState = await claudeAuth
+        var claudeAuthState = await claudeAuth
+        claudeAuthState.loggedIn = !(limits.stale == .authExpired || limits.stale == .noToken)
+        claudeAuthState.method = "AIPulse"
         let codexAuthState = await codexAuth
         var report = UsageReport(
             schemaVersion: UsageReport.schemaVersion,

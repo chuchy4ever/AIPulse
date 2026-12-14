@@ -172,6 +172,23 @@ final class ClaudeUsageTests: XCTestCase {
         XCTAssertEqual(state.files.values.first?.offset, size)
     }
 
+    func testDailyWritesBackupOfStateAndKeepsItForADay() throws {
+        try write("p1/main.jsonl", record("2026-12-10T12:00:00Z", "claude-opus-5-5", usageA, id: "m1", requestId: "r1"))
+        _ = try daily()
+        let stateFile = root.appendingPathComponent("state.json")
+        let backup = root.appendingPathComponent("state.json.bak")
+        let firstState = try Data(contentsOf: stateFile)
+        XCTAssertEqual(try Data(contentsOf: backup), firstState)
+        let backupDate = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: backup.path)[.modificationDate] as? Date)
+
+        try write("p1/main.jsonl", record("2026-12-10T13:00:00Z", "claude-opus-5-5", ["input_tokens": 7], id: "m4", requestId: "r4"))
+        _ = try daily()
+
+        XCTAssertNotEqual(try Data(contentsOf: stateFile), firstState)
+        XCTAssertEqual(try Data(contentsOf: backup), firstState)
+        XCTAssertEqual(try XCTUnwrap(FileManager.default.attributesOfItem(atPath: backup.path)[.modificationDate] as? Date), backupDate)
+    }
+
     private func daily(
         prices: PriceTable? = nil,
         rebuild: Bool = false,

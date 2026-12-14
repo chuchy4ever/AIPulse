@@ -13,6 +13,7 @@ public struct ClaudeUsageService {
         var state = rebuild ? ScanState() : ScanState.load(from: stateFile)
         scanner.scan(state: &state, since: since)
         try state.save(to: stateFile)
+        backupStateIfStale()
         return state.days
             .filter { $0.key >= since }
             .sorted { $0.key < $1.key }
@@ -28,5 +29,14 @@ public struct ClaudeUsageService {
                     }
                 return DailyUsage(day: entry.key, models: models)
             }
+    }
+
+    private func backupStateIfStale() {
+        let backup = stateFile.appendingPathExtension("bak")
+        if let modified = (try? FileManager.default.attributesOfItem(atPath: backup.path))?[.modificationDate] as? Date,
+           Date().timeIntervalSince(modified) < 86_400 {
+            return
+        }
+        try? AtomicWrite.write(Data(contentsOf: stateFile), to: backup)
     }
 }

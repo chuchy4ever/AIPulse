@@ -140,33 +140,25 @@ final class LoginTests: XCTestCase {
 
         let (expiredAlerts, expiredState) = TokenAlertPolicy.decide(
             signedOut: true,
-            state: TokenAlertState(alertShown: false, signedInAt: nil, reminderShown: false),
+            state: TokenAlertState(alertShown: false, signedInAt: nil),
             now: now
         )
         XCTAssertEqual(expiredAlerts, [.expired])
-        XCTAssertEqual(expiredState, TokenAlertState(alertShown: true, signedInAt: nil, reminderShown: false))
+        XCTAssertEqual(expiredState, TokenAlertState(alertShown: true, signedInAt: nil))
 
         let (repeatAlerts, _) = TokenAlertPolicy.decide(signedOut: true, state: expiredState, now: now)
         XCTAssertEqual(repeatAlerts, [])
 
         let (restoredAlerts, restoredState) = TokenAlertPolicy.decide(signedOut: false, state: expiredState, now: now)
         XCTAssertEqual(restoredAlerts, [.restored])
-        XCTAssertEqual(restoredState, TokenAlertState(alertShown: false, signedInAt: nil, reminderShown: false))
+        XCTAssertEqual(restoredState, TokenAlertState(alertShown: false, signedInAt: nil))
 
-        let young = TokenAlertState(alertShown: false, signedInAt: now.addingTimeInterval(-23 * day), reminderShown: false)
-        let (youngAlerts, youngState) = TokenAlertPolicy.decide(signedOut: false, state: young, now: now)
-        XCTAssertEqual(youngAlerts, [])
-        XCTAssertEqual(youngState, young)
+        let old = TokenAlertState(alertShown: false, signedInAt: now.addingTimeInterval(-30 * day))
+        let (oldAlerts, oldState) = TokenAlertPolicy.decide(signedOut: false, state: old, now: now)
+        XCTAssertEqual(oldAlerts, [])
+        XCTAssertEqual(oldState, old)
 
-        let old = TokenAlertState(alertShown: false, signedInAt: now.addingTimeInterval(-24 * day), reminderShown: false)
-        let (reminderAlerts, reminderState) = TokenAlertPolicy.decide(signedOut: false, state: old, now: now)
-        XCTAssertEqual(reminderAlerts, [.reminder])
-        XCTAssertEqual(reminderState, TokenAlertState(alertShown: false, signedInAt: old.signedInAt, reminderShown: true))
-
-        let (secondAlerts, _) = TokenAlertPolicy.decide(signedOut: false, state: reminderState, now: now)
-        XCTAssertEqual(secondAlerts, [])
-
-        let unknown = TokenAlertState(alertShown: false, signedInAt: nil, reminderShown: false)
+        let unknown = TokenAlertState(alertShown: false, signedInAt: nil)
         let (unknownAlerts, _) = TokenAlertPolicy.decide(signedOut: false, state: unknown, now: now)
         XCTAssertEqual(unknownAlerts, [])
     }
@@ -175,14 +167,14 @@ final class LoginTests: XCTestCase {
         let signedInFile = dataDirectory.appendingPathComponent(".signed-in-at")
         try "1700000000".write(to: signedInFile, atomically: true, encoding: .utf8)
 
-        let state = TokenAlertState(alertShown: true, signedInAt: Date(timeIntervalSince1970: 1_700_000_000), reminderShown: true)
+        let state = TokenAlertState(alertShown: true, signedInAt: Date(timeIntervalSince1970: 1_700_000_000))
         TokenAlertPolicy.save(state, dataDirectory: dataDirectory)
         XCTAssertEqual(TokenAlertPolicy.loadState(dataDirectory: dataDirectory), state)
 
-        TokenAlertPolicy.save(TokenAlertState(alertShown: false, signedInAt: nil, reminderShown: false), dataDirectory: dataDirectory)
+        TokenAlertPolicy.save(TokenAlertState(alertShown: false, signedInAt: nil), dataDirectory: dataDirectory)
         XCTAssertEqual(
             TokenAlertPolicy.loadState(dataDirectory: dataDirectory),
-            TokenAlertState(alertShown: false, signedInAt: Date(timeIntervalSince1970: 1_700_000_000), reminderShown: false)
+            TokenAlertState(alertShown: false, signedInAt: Date(timeIntervalSince1970: 1_700_000_000))
         )
         XCTAssertEqual(try String(contentsOf: signedInFile, encoding: .utf8), "1700000000")
     }

@@ -3,24 +3,19 @@ import Foundation
 public enum TokenAlert: Equatable, Sendable {
     case expired
     case restored
-    case reminder
 }
 
 public struct TokenAlertState: Equatable, Sendable {
     public var alertShown: Bool
     public var signedInAt: Date?
-    public var reminderShown: Bool
 
-    public init(alertShown: Bool, signedInAt: Date?, reminderShown: Bool) {
+    public init(alertShown: Bool, signedInAt: Date?) {
         self.alertShown = alertShown
         self.signedInAt = signedInAt
-        self.reminderShown = reminderShown
     }
 }
 
 public enum TokenAlertPolicy {
-    public static let remindAfter: TimeInterval = 24 * 86400
-
     public static func decide(signedOut: Bool, state: TokenAlertState, now: Date) -> (alerts: [TokenAlert], newState: TokenAlertState) {
         var newState = state
         var alerts: [TokenAlert] = []
@@ -32,10 +27,6 @@ public enum TokenAlertPolicy {
             alerts.append(.restored)
             newState.alertShown = false
         }
-        if !state.reminderShown, let signedInAt = state.signedInAt, now.timeIntervalSince(signedInAt) >= remindAfter {
-            alerts.append(.reminder)
-            newState.reminderShown = true
-        }
         return (alerts, newState)
     }
 
@@ -46,14 +37,12 @@ public enum TokenAlertPolicy {
             .map { Date(timeIntervalSince1970: TimeInterval($0)) }
         return TokenAlertState(
             alertShown: fileManager.fileExists(atPath: dataDirectory.appendingPathComponent(".token-alert").path),
-            signedInAt: signedInAt,
-            reminderShown: fileManager.fileExists(atPath: dataDirectory.appendingPathComponent(".token-reminder").path)
+            signedInAt: signedInAt
         )
     }
 
     public static func save(_ s: TokenAlertState, dataDirectory: URL) {
         setMarker(".token-alert", present: s.alertShown, dataDirectory: dataDirectory)
-        setMarker(".token-reminder", present: s.reminderShown, dataDirectory: dataDirectory)
     }
 
     private static func setMarker(_ name: String, present: Bool, dataDirectory: URL) {

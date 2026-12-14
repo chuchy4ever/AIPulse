@@ -171,7 +171,7 @@ Or from the app: Settings → Sign-in → Log out (removes the OAuth session) �
 ## Troubleshooting
 
 **Everything reads zero, history is empty**
-- Delete `~/.local/share/aipulse/scan-state-v1.json`; the next collection reads all logs from the start
+- Rename `~/.local/share/aipulse/scan-state-v1.json` rather than deleting it; the next collection reads all logs from the start. That file is also your history: Claude Code deletes old transcripts, so days older than its cleanup period exist nowhere else. A copy no older than a day sits next to it as `scan-state-v1.json.bak`
 - The `errors` array in `~/.local/share/aipulse/report-v1.json` says which source failed
 
 **No limits showing**

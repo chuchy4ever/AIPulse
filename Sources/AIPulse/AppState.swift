@@ -340,8 +340,6 @@ class AppState: ObservableObject {
                 }
             case .restored:
                 Notifier.deliver(title: "AIPulse", subtitle: "", body: L.t("token.restored", language))
-            case .reminder:
-                Notifier.deliver(title: "AIPulse", subtitle: "", body: L.t("token.reminder", language))
             }
         }
     }

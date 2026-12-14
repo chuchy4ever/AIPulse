@@ -88,7 +88,8 @@ final class CollectorTests: XCTestCase {
         daily: @escaping @Sendable (String, PriceTable) throws -> [DailyUsage] = { _, _ in [] },
         prices: @escaping @Sendable () async -> (PriceTable, ReportError?) = { (PriceTable(prices: [:]), nil) },
         limits: @escaping @Sendable (LimitsState?) async -> LimitsState = { _ in LimitsState() },
-        openai: ServiceStatus? = CollectorTests.openaiStatus
+        openai: ServiceStatus? = CollectorTests.openaiStatus,
+        claudeAuth: ProviderAuth = CollectorTests.claudeAuth
     ) -> CollectorDependencies {
         let anthropic = CollectorTests.anthropicStatus
         let clock = self.clock
@@ -99,7 +100,7 @@ final class CollectorTests: XCTestCase {
             status: { url in
                 url == StatusPageClient.anthropic ? anthropic : openai
             },
-            claudeAuth: { CollectorTests.claudeAuth },
+            claudeAuth: { claudeAuth },
             codexAuth: { CollectorTests.codexAuth },
             now: { clock.value }
         )
@@ -115,7 +116,10 @@ final class CollectorTests: XCTestCase {
             UsageTotals(tokens: TokenCounts(input: 1000, output: 200, cacheCreation: 3000, cacheRead: 10000), cost: 0.5)
         )
         XCTAssertEqual(report.services, ["anthropic": CollectorTests.anthropicStatus, "openai": CollectorTests.openaiStatus])
-        XCTAssertEqual(report.auth, ["claude": CollectorTests.claudeAuth, "codex": CollectorTests.codexAuth])
+        XCTAssertEqual(report.auth, [
+            "claude": ProviderAuth(loggedIn: true, email: nil, subscriptionType: "max", method: "AIPulse", account: nil),
+            "codex": CollectorTests.codexAuth,
+        ])
         XCTAssertNil(report.codex)
         XCTAssertEqual(report.schemaVersion, 1)
         XCTAssertEqual(report.generatedAt, "2026-10-05T10:00:00.000Z")
@@ -131,6 +135,39 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(report.errors, [ReportError(source: "claude", message: "boom")])
         XCTAssertEqual(report.claude.totals, .zero)
         XCTAssertEqual(store.load(), report)
+    }
+
+    func testClaudeLoggedOutWhenAIPulseHasNoToken() async {
+        let collector = Collector(
+            dependencies: dependencies(limits: { _ in LimitsState(stale: .noToken) }),
+            store: store,
+            periods: periods
+        )
+
+        let report = await collector.collect()
+
+        XCTAssertEqual(
+            report.auth["claude"],
+            ProviderAuth(loggedIn: false, email: nil, subscriptionType: "max", method: "AIPulse", account: nil)
+        )
+    }
+
+    func testClaudeLoggedInFollowsAIPulseWhenCLIProbeSaysOut() async {
+        let collector = Collector(
+            dependencies: dependencies(
+                limits: { _ in CollectorTests.initialLimits },
+                claudeAuth: ProviderAuth(loggedIn: false, email: nil, subscriptionType: nil, method: nil, account: nil)
+            ),
+            store: store,
+            periods: periods
+        )
+
+        let report = await collector.collect()
+
+        XCTAssertEqual(
+            report.auth["claude"],
+            ProviderAuth(loggedIn: true, email: nil, subscriptionType: nil, method: "AIPulse", account: nil)
+        )
     }
 
     func testMissingOpenAIStatusIsReported() async {
