@@ -1,10 +1,11 @@
 import Foundation
 import SwiftUI
+import AIPulseCore
 
 class AppState: ObservableObject {
     static var isSnapshotting = false
 
-    @Published var data: UsageData?
+    @Published var report: UsageReport?
     @Published var config: Config?
     @Published var error: String?
     @Published var barValue: String = "—"
@@ -14,30 +15,18 @@ class AppState: ObservableObject {
     @Published var isRefreshingLimits: Bool = false
     @Published var refreshStartedAt: Date?
     @Published var collectError: String?
+    @Published var isLoggingIn: Bool = false
 
-    private let dataPath = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".local/share/aipulse/data.json")
+    private let collector = Collector(dependencies: .live(), store: ReportStore(file: CorePaths.reportFile), periods: Periods())
     private let configPath = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/share/aipulse/config.json")
+    private var collectedOnce = false
 
     func loadData() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        Task { [weak self] in
             guard let self = self else { return }
 
-            var loadedData: UsageData?
             var loadedConfig: Config?
-            var loadError: String?
-
-            var decodeFailure: Error?
-
-            do {
-                let raw = try Data(contentsOf: self.dataPath)
-                loadedData = try JSONDecoder().decode(UsageData.self, from: raw)
-                loadError = nil
-            } catch {
-                loadedData = nil
-                decodeFailure = error
-            }
 
             if let data = try? Data(contentsOf: self.configPath),
                let decoded = try? JSONDecoder().decode(Config.self, from: data) {
@@ -46,15 +35,16 @@ class AppState: ObservableObject {
                 loadedConfig = Config(activeProvider: "claude", barMetric: "weekly", workDays: 5, refreshMinutes: 5, barStyle: "percentage", language: "cs", historyPeriod: "week")
             }
 
-            if let failure = decodeFailure {
-                let lang = loadedConfig?.language ?? "cs"
-                loadError = String(format: L.t("error.data_load_failed", lang), "\(failure)" as NSString)
-            }
+            let report = await self.collector.latest()
 
-            DispatchQueue.main.async {
-                self.data = loadedData
+            await MainActor.run {
+                self.report = report
                 self.config = loadedConfig
-                self.error = loadError
+                if report == nil && !self.isCollecting && self.collectedOnce {
+                    self.error = L.t("error.no_report", loadedConfig?.language ?? "cs")
+                } else {
+                    self.error = nil
+                }
                 self.updateBarDisplay()
                 // The first load is when the saved interval becomes known; scheduling earlier would always use the default.
                 if self.collectTimer == nil && !AppState.isSnapshotting {
@@ -63,12 +53,16 @@ class AppState: ObservableObject {
 
                 // Not while snapshotting: the watcher writes its state file and can
                 // fire a notification, and a screenshot tool must do neither.
-                if !AppState.isSnapshotting, let data = loadedData, let config = loadedConfig {
+                if !AppState.isSnapshotting, let report = report, let config = loadedConfig {
                     let watcher = ServiceWatcher()
-                    watcher.checkAndNotify(data: data, config: config)
+                    watcher.checkAndNotify(report: report, config: config)
                 }
 
                 NotificationCenter.default.post(name: NSNotification.Name("AppStateDidUpdate"), object: nil)
+
+                if report == nil && !AppState.isSnapshotting {
+                    self.runCollection()
+                }
             }
         }
     }
@@ -84,18 +78,18 @@ class AppState: ObservableObject {
         var displayValue: String = "—"
         var percent: Int = 0
 
-        if metric == "weekly", let limits = data?.limits, let weekly = limits.weekly {
+        if metric == "weekly", let limits = report?.limits, let weekly = limits.weekly {
             percent = weekly.percent
             displayValue = "\(percent)%"
-        } else if metric == "session", let limits = data?.limits, let session = limits.session {
+        } else if metric == "session", let limits = report?.limits, let session = limits.session {
             percent = session.percent
             displayValue = "\(percent)%"
         } else if metric == "tokens" {
             if config.activeProvider == "claude" {
-                let tokens = data?.claude.totals.totalTokens ?? 0
+                let tokens = report?.claude.totals.total ?? 0
                 displayValue = formatTokens(tokens)
             } else if config.activeProvider == "codex" {
-                let tokens = data?.codex.totals.totalTokens ?? 0
+                let tokens = report?.codex?.totals.total ?? 0
                 displayValue = formatTokens(tokens)
             }
         }
@@ -250,72 +244,104 @@ class AppState: ObservableObject {
         }
     }
 
-    func runCollectScriptAsync() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let scriptPath = Scripts.url("collect.sh"), FileManager.default.fileExists(atPath: scriptPath.path) else {
-                DispatchQueue.main.async {
-                    let lang = self?.config?.language ?? "cs"
-                    self?.collectError = String(format: L.t("error.collect_start_failed", lang), "collect.sh" as NSString)
+    func runCollection() {
+        isCollecting = true
+        collectError = nil
+        Task { [weak self] in
+            guard let self = self else { return }
+            let report = await self.collector.collect()
+            await MainActor.run {
+                self.collectError = report.errors.first { $0.source == "claude" }?.message
+                self.isCollecting = false
+                self.collectedOnce = true
+                self.loadData()
+                if !AppState.isSnapshotting {
+                    self.handleTokenAlerts(report)
                 }
-                return
             }
+        }
+    }
 
-            let process = Process()
-            process.executableURL = scriptPath
+    @MainActor func login() async {
+        guard !isLoggingIn else { return }
+        isLoggingIn = true
+        defer { isLoggingIn = false }
+        let language = config?.language ?? "cs"
 
-            let pipe = Pipe()
-            process.standardError = pipe
-
-            DispatchQueue.main.async {
-                self?.isCollecting = true
-                self?.collectError = nil
+        let report = await collector.refreshLimits()
+        if !AppState.isSnapshotting {
+            handleTokenAlerts(report)
+        }
+        if let limits = report?.limits, limits.stale == nil {
+            let fresh = await collector.collect()
+            loadData()
+            if !AppState.isSnapshotting {
+                handleTokenAlerts(fresh)
             }
+            showLoginDialog(L.t("login.already", language))
+            return
+        }
+        if report?.limits?.stale == .failed {
+            showLoginDialog(L.t("login.failed", language))
+            return
+        }
 
-            // Drain stderr while the script runs: a full pipe would block it forever.
-            var errorData = Data()
-            let errorLock = NSLock()
-            pipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                errorLock.lock()
-                errorData.append(chunk)
-                errorLock.unlock()
+        let flow = OAuthLoginFlow(store: KeychainCredentialStore(), client: OAuthTokenClient(), dataDirectory: CorePaths.signedInFile.deletingLastPathComponent())
+        let result = await flow.run { url in
+            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+        }
+        switch result {
+        case .success:
+            let fresh = await collector.collect()
+            collectError = fresh.errors.first { $0.source == "claude" }?.message
+            loadData()
+            if !AppState.isSnapshotting {
+                handleTokenAlerts(fresh)
             }
+            showLoginDialog(L.t("login.success", language))
+        case .timedOut, .refused, .stateMismatch:
+            showLoginDialog(L.t("login.aborted", language))
+        case .exchangeFailed, .storeFailed, .serverFailed:
+            showLoginDialog(L.t("login.failed", language))
+        }
+    }
 
-            do {
-                try process.run()
-                // A hung collector would keep isCollecting true and stop every later scheduled run.
-                DispatchQueue.global().asyncAfter(deadline: .now() + 300) {
-                    if process.isRunning {
-                        process.terminate()
+    @MainActor private func showLoginDialog(_ text: String) {
+        let alert = NSAlert()
+        alert.messageText = "Claude Code"
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    @MainActor func handleTokenAlerts(_ report: UsageReport?) {
+        guard let limits = report?.limits else { return }
+        let dir = CorePaths.signedInFile.deletingLastPathComponent()
+        let state = TokenAlertPolicy.loadState(dataDirectory: dir)
+        let signedOut = limits.stale == .authExpired || (limits.stale == .noToken && state.signedInAt != nil)
+        let decision = TokenAlertPolicy.decide(signedOut: signedOut, state: state, now: Date())
+        TokenAlertPolicy.save(decision.newState, dataDirectory: dir)
+        let language = config?.language ?? "cs"
+
+        for alert in decision.alerts {
+            switch alert {
+            case .expired:
+                DispatchQueue.main.async { [weak self] in
+                    let prompt = NSAlert()
+                    prompt.messageText = "AIPulse"
+                    prompt.informativeText = L.t("token.expired_alert", language)
+                    prompt.addButton(withTitle: L.t("token.button_login", language))
+                    prompt.addButton(withTitle: L.t("token.button_later", language))
+                    NSApp.activate(ignoringOtherApps: true)
+                    if prompt.runModal() == .alertFirstButtonReturn {
+                        Task { [weak self] in await self?.login() }
                     }
                 }
-                process.waitUntilExit()
-                pipe.fileHandleForReading.readabilityHandler = nil
-
-                if process.terminationStatus == 0 {
-                    DispatchQueue.main.async {
-                        self?.isCollecting = false
-                        self?.collectError = nil
-                        self?.loadData()
-                    }
-                } else {
-                    let lang = self?.config?.language ?? "cs"
-                    errorLock.lock()
-                    let errorText = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    errorLock.unlock()
-                    let errorMsg = errorText.isEmpty ? L.t("error.unknown", lang) : errorText
-
-                    DispatchQueue.main.async {
-                        self?.isCollecting = false
-                        self?.collectError = errorMsg
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    let lang = self?.config?.language ?? "cs"
-                    self?.isCollecting = false
-                    self?.collectError = String(format: L.t("error.collect_start_failed", lang), "\(error)" as NSString)
-                }
+            case .restored:
+                Notifier.deliver(title: "AIPulse", subtitle: "", body: L.t("token.restored", language))
+            case .reminder:
+                Notifier.deliver(title: "AIPulse", subtitle: "", body: L.t("token.reminder", language))
             }
         }
     }
@@ -327,7 +353,7 @@ class AppState: ObservableObject {
         let interval = TimeInterval(max(1, minutes) * 60)
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self = self, !self.isCollecting else { return }
-            self.runCollectScriptAsync()
+            self.runCollection()
         }
         timer.tolerance = interval * 0.1
         // Common modes: the default mode pauses while a menu or the popover is tracking.
@@ -609,44 +635,32 @@ extension AppState {
                 self?.collectError = L.t("error.limits_timeout", language)
             }
         }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let script = Scripts.url("refresh-limits.sh"), FileManager.default.fileExists(atPath: script.path) else {
-                DispatchQueue.main.async {
-                    self?.isRefreshingLimits = false
-                    self?.collectError = L.t("error.limits_failed", self?.config?.language ?? "cs")
-                }
-                return
-            }
-            let process = Process()
-            process.executableURL = script
-            let errorPipe = Pipe()
-            process.standardError = errorPipe
-            process.standardOutput = Pipe()
-
-            var failure: String?
-            do {
-                try process.run()
-                process.waitUntilExit()
-                if process.terminationStatus != 0 {
-                    let language = self?.config?.language ?? "cs"
-                    let raw = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                    let text = String(data: raw, encoding: .utf8) ?? ""
-                    if text.contains("AUTH_EXPIRED") {
-                        failure = L.t("error.auth_expired", language)
-                    } else {
-                        failure = text.isEmpty ? L.t("error.limits_failed", language) : text
-                    }
-                }
-            } catch {
-                failure = error.localizedDescription
-            }
-
+        let collector = self.collector
+        Task {
+            let report = await collector.refreshLimits()
             let elapsed = Date().timeIntervalSince(started)
             let remaining = max(0, AppState.spinDuration - elapsed)
-            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                let language = self?.config?.language ?? "cs"
+                let failure: String?
+                if let report = report {
+                    switch report.limits?.stale {
+                    case .authExpired?, .noToken?:
+                        failure = L.t("error.auth_expired", language)
+                    case .failed?:
+                        failure = L.t("error.limits_failed", language)
+                    default:
+                        failure = nil
+                    }
+                } else {
+                    failure = L.t("error.limits_failed", language)
+                }
                 self?.isRefreshingLimits = false
                 self?.collectError = failure
                 self?.loadData()
+                if !AppState.isSnapshotting {
+                    self?.handleTokenAlerts(report)
+                }
             }
         }
     }

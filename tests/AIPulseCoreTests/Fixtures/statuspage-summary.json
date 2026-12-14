@@ -1,0 +1,33 @@
+{
+  "status": {
+    "indicator": "none",
+    "description": "All Systems Operational"
+  },
+  "components": [
+    {
+      "id": "a1",
+      "name": "claude.ai",
+      "status": "operational",
+      "group": false
+    },
+    {
+      "id": "a2",
+      "name": "Claude Code",
+      "status": "degraded_performance",
+      "group": false
+    },
+    {
+      "id": "a3",
+      "name": "API",
+      "status": "operational",
+      "group": true
+    }
+  ],
+  "incidents": [
+    {
+      "name": "Elevated errors on Claude Code",
+      "status": "resolved",
+      "impact": "minor"
+    }
+  ]
+}

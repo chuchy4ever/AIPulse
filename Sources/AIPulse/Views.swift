@@ -2,6 +2,7 @@ import SwiftUI
 import Charts
 import ServiceManagement
 import AppKit
+import AIPulseCore
 
 func parseISO(_ value: String) -> Date? {
     let withFraction = ISO8601DateFormatter()
@@ -26,16 +27,16 @@ struct PopoverView: View {
         let metricLabel = metric == "session" ? L.t("donut.session_window", language) : L.t("donut.weekly_limit", language)
 
         return ZStack {
-            if let data = appState.data {
+            if let report = appState.report {
                 VStack(spacing: 12) {
                     HeaderView(appState: appState)
                     Divider()
 
-                    if let limits = data.limits,
+                    if let limits = report.limits,
                        let percent = (metric == "session" ? limits.session?.percent : limits.weekly?.percent) {
                         DonutSectionView(appState: appState, percent: percent,
                             metricLabel: metricLabel,
-                            data: data
+                            report: report
                         )
 
                         LimitRowsView(limits: limits, appState: appState)
@@ -44,7 +45,7 @@ struct PopoverView: View {
                         // say out loud that nothing behind it is moving.
                         if let stale = limits.stale {
                             Label(
-                                L.t(stale == "auth_expired" ? "limits.stale_auth" : "limits.stale_failed", language),
+                                L.t(stale == .authExpired ? "limits.stale_auth" : "limits.stale_failed", language),
                                 systemImage: "exclamationmark.triangle.fill"
                             )
                             .font(.system(size: 10))
@@ -61,16 +62,16 @@ struct PopoverView: View {
                             .padding(.horizontal, 12)
                     }
 
-                    if let weekData = data.aggregations.currentWeekByDayOfWeek,
+                    if let weekData = report.claude.limitWindowByWeekday,
                        !weekData.isEmpty {
-                        DayOfWeekChartView(data: weekData, appState: appState, limits: data.limits)
+                        DayOfWeekChartView(data: weekData, appState: appState, limits: report.limits)
                             .padding(.horizontal, 12)
                     }
 
-                    ModelsView(data: data, appState: appState)
+                    ModelsView(report: report, appState: appState)
                         .padding(.horizontal, 12)
 
-                    FooterView(generatedAt: data.generatedAt, limitsFetchedAt: data.limits?.fetchedAt, language: language)
+                    FooterView(generatedAt: report.generatedAt, limitsFetchedAt: report.limits?.fetchedAt, language: language)
                         .padding(.horizontal, 12)
                         .padding(.bottom, 12)
                 }
@@ -120,7 +121,7 @@ struct DonutSectionView: View {
     @ObservedObject var appState: AppState
     let percent: Int
     let metricLabel: String
-    let data: UsageData?
+    let report: UsageReport?
 
     var body: some View {
         return VStack(alignment: .leading, spacing: 8) {
@@ -137,14 +138,14 @@ struct DonutSectionView: View {
 
                 }
 
-                if let data = data, let components = data.services.anthropic.components, !components.isEmpty {
+                if let components = report?.services["anthropic"]?.components, !components.isEmpty {
                     VStack(alignment: .leading, spacing: 7) {
                         Text(L.t("services.header", appState.config?.language ?? "cs"))
                             .font(.system(size: 11, weight: .semibold))
                             .padding(.bottom, 2)
 
                         ForEach(0..<components.count, id: \.self) { idx in
-                            componentRowCompact(components[idx], incidents: data.services.anthropic.incidents ?? [])
+                            componentRowCompact(components[idx], incidents: report?.services["anthropic"]?.incidents ?? [])
                         }
                     }
                     .onTapGesture {
@@ -248,7 +249,7 @@ struct DonutChartView: View {
 }
 
 struct LimitRowsView: View {
-    let limits: Limits
+    let limits: LimitsState
     @ObservedObject var appState: AppState
 
     var body: some View {
@@ -371,9 +372,9 @@ struct LimitRowView: View {
 }
 
 struct DayOfWeekChartView: View {
-    let data: [DayData]
+    let data: [WeekdayTotal]
     @ObservedObject var appState: AppState
-    let limits: Limits?
+    let limits: LimitsState?
 
     var czechDays: [String] {
         let language = appState.config?.language ?? "cs"
@@ -401,7 +402,7 @@ struct DayOfWeekChartView: View {
                 HStack(alignment: .bottom, spacing: 6) {
                     ForEach(0..<7, id: \.self) { index in
                         VStack(spacing: 4) {
-                            if let dayData = data.first(where: { englishNameToIndex($0.name) == index }) {
+                            if let dayData = data.first(where: { $0.weekday == index + 1 }) {
                                 let percent = dayPercentages[index]
                                 ZStack(alignment: .bottom) {
                                     RoundedRectangle(cornerRadius: 3)
@@ -415,7 +416,7 @@ struct DayOfWeekChartView: View {
                                         Spacer()
                                         VStack(alignment: .trailing, spacing: 2) {
                                             let locale = language == "en" ? Locale(identifier: "en_US") : Locale(identifier: "cs_CZ")
-                                            Text(String(format: "%.0f M", locale: locale, Double(dayData.tokens) / 1_000_000))
+                                            Text(String(format: "%.0f M", locale: locale, Double(dayData.totals.total) / 1_000_000))
                                                 .font(.system(size: 9, design: .monospaced))
                                             Text(String(format: "%.1f %%", locale: locale, percent))
                                                 .font(.system(size: 8, design: .monospaced))
@@ -429,7 +430,7 @@ struct DayOfWeekChartView: View {
                                     .frame(height: CGFloat(percent) / CGFloat(maxPercent) * 60)
                                 }
                                 .frame(maxHeight: 60)
-                                .help(String(format: "%@ · %.1f M · %.1f %%", dayLabels[index], Double(dayData.tokens) / 1_000_000, percent))
+                                .help(String(format: "%@ · %.1f M · %.1f %%", dayLabels[index], Double(dayData.totals.total) / 1_000_000, percent))
                             } else {
                                 RoundedRectangle(cornerRadius: 3)
                                     .fill(Color.gray.opacity(0.2))
@@ -493,7 +494,7 @@ struct DayOfWeekChartView: View {
 
     private func calculateWeeklyCapacity() -> Double {
         guard let limits = limits, let weekly = limits.weekly, weekly.percent > 0 else { return 0 }
-        let totalTokens = Double(data.map { $0.tokens }.reduce(0, +))
+        let totalTokens = Double(data.map { $0.totals.total }.reduce(0, +))
         return totalTokens / (Double(weekly.percent) / 100.0)
     }
 
@@ -504,20 +505,16 @@ struct DayOfWeekChartView: View {
 
         var percentages = Array(repeating: 0.0, count: 7)
         for index in 0..<7 {
-            if let dayData = data.first(where: { englishNameToIndex($0.name) == index }) {
-                percentages[index] = (Double(dayData.tokens) / weeklyCapacity) * 100.0
+            if let dayData = data.first(where: { $0.weekday == index + 1 }) {
+                percentages[index] = (Double(dayData.totals.total) / weeklyCapacity) * 100.0
             }
         }
         return percentages
     }
-
-    private func englishNameToIndex(_ name: String) -> Int {
-        return englishDays.firstIndex(of: name) ?? -1
-    }
 }
 
 struct ModelsView: View {
-    let data: UsageData
+    let report: UsageReport
     @ObservedObject var appState: AppState
 
     var body: some View {
@@ -526,12 +523,12 @@ struct ModelsView: View {
             Text(L.t("models.title", language))
                 .font(.system(size: 12, weight: .semibold))
 
-            ForEach(Array(data.aggregations.currentWeekByModel.prefix(8)), id: \.model) { model in
+            ForEach(Array(report.claude.currentWeekByModel.prefix(8)), id: \.model) { model in
                 HStack {
                     Text(model.model)
                         .font(.system(size: 11))
                     Spacer()
-                    Text(appState.formatTokens(model.tokens))
+                    Text(appState.formatTokens(model.totals.total))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -603,7 +600,7 @@ struct ErrorView: View {
                 .foregroundColor(.secondary)
 
             Button(L.t("error.run_collect", language)) {
-                appState.runCollectScriptAsync()
+                appState.runCollection()
             }
             .buttonStyle(.bordered)
         }
@@ -674,24 +671,16 @@ struct LoginSectionView: View {
     @State private var logoutError: String?
     @State private var isLoggingIn = false
 
-    func runLoginScript() {
-        guard let scriptPath = Scripts.url("login.py"), FileManager.default.fileExists(atPath: scriptPath.path) else { return }
-
-        let process = Process()
-        process.executableURL = scriptPath
-        try? process.run()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            appState.loadData()
-        }
+    func startLogin() {
+        Task { await appState.login() }
     }
 
     var body: some View {
         let language = appState.config?.language ?? "cs"
         let activeProvider = appState.config?.activeProvider ?? "claude"
         let currentAuth = activeProvider == "claude"
-            ? appState.data?.auth.claude
-            : appState.data?.auth.codex
+            ? appState.report?.auth["claude"]
+            : appState.report?.auth["codex"]
 
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
@@ -767,9 +756,10 @@ struct LoginSectionView: View {
                         }
                     } else {
                         Button(L.t("login.login_button", language)) {
-                            runLoginScript()
+                            startLogin()
                         }
                         .buttonStyle(.bordered)
+                        .disabled(appState.isLoggingIn)
                     }
                 } else {
                     if auth.loggedIn {
@@ -902,76 +892,56 @@ struct HistorySectionView: View {
     private var rows: [HistoryRow] {
         let period = selectedPeriod
 
-        if period == "day", let claude = appState.data?.claude, let dailyData = claude.dailyData {
-            let sorted = dailyData.sorted { (a, b) in
-                guard let ap = a.period, let bp = b.period, let aDate = parseISO(ap), let bDate = parseISO(bp) else { return false }
-                return aDate < bDate
-            }
-            let recent = Array(sorted.suffix(30))
-            return recent.map { item in
+        if period == "day", let report = appState.report {
+            return report.claude.daily.suffix(30).map { item in
                 HistoryRow(
-                    id: item.period ?? "",
-                    label: appState.getDayLabel(item.period ?? ""),
-                    tableLabel: appState.getDayLabelLong(item.period ?? ""),
-                    tokens: item.totalTokens,
-                    cost: item.totalCost,
-                    input: item.inputTokens,
-                    cache: item.cacheTokens,
-                    output: item.outputTokens
+                    id: item.key,
+                    label: appState.getDayLabel(item.key),
+                    tableLabel: appState.getDayLabelLong(item.key),
+                    tokens: item.totals.total,
+                    cost: item.totals.cost,
+                    input: item.totals.input,
+                    cache: item.totals.cache,
+                    output: item.totals.output
                 )
             }
-        } else if period == "month", let monthlyData = appState.data?.aggregations.monthlyHistory {
-            let sorted = monthlyData.sorted { $0.month < $1.month }
-            return sorted.map { item in
+        } else if period == "month", let report = appState.report {
+            return report.claude.monthly.map { item in
                 HistoryRow(
-                    id: item.month,
-                    label: appState.formatMonthLabel(item.month),
-                    tableLabel: appState.formatMonthLabelLong(item.month),
-                    tokens: item.tokens,
-                    cost: item.cost,
-                    input: item.inputTokens,
-                    cache: item.cacheTokens,
-                    output: item.outputTokens
+                    id: item.key,
+                    label: appState.formatMonthLabel(item.key),
+                    tableLabel: appState.formatMonthLabelLong(item.key),
+                    tokens: item.totals.total,
+                    cost: item.totals.cost,
+                    input: item.totals.input,
+                    cache: item.totals.cache,
+                    output: item.totals.output
                 )
             }
         } else {
-            let weeklyData = appState.data?.aggregations.weeklyHistory ?? []
-            let sorted = weeklyData.sorted { a, b in
-                let aParts = a.week.split(separator: "-").map(String.init)
-                let bParts = b.week.split(separator: "-").map(String.init)
-                guard aParts.count == 2, bParts.count == 2,
-                      let aYear = Int(aParts[0]), let bYear = Int(bParts[0]),
-                      let aWeek = Int(aParts[1].replacingOccurrences(of: "W", with: "")),
-                      let bWeek = Int(bParts[1].replacingOccurrences(of: "W", with: "")) else {
-                    return a.week < b.week
-                }
-                if aYear != bYear { return aYear < bYear }
-                return aWeek < bWeek
-            }
-            let recent = Array(sorted.suffix(12))
-            return recent.map { item -> HistoryRow in
-                let parts = item.week.split(separator: "-").map(String.init)
+            let weeklyData = appState.report?.claude.weekly ?? []
+            return weeklyData.map { item -> HistoryRow in
+                let parts = item.key.split(separator: "-").map(String.init)
                 let number = parts.last?.replacingOccurrences(of: "W", with: "") ?? ""
                 let year = parts.first ?? ""
                 return HistoryRow(
-                    id: item.week,
-                    label: String(item.week.split(separator: "-").last ?? ""),
+                    id: item.key,
+                    label: String(item.key.split(separator: "-").last ?? ""),
                     tableLabel: String(format: L.t("history.week_label", appState.config?.language ?? "cs"),
                                        number as NSString, year as NSString),
-                    tokens: item.tokens,
-                    cost: item.cost,
-                    input: item.inputTokens,
-                    cache: item.cacheTokens,
-                    output: item.outputTokens
+                    tokens: item.totals.total,
+                    cost: item.totals.cost,
+                    input: item.totals.input,
+                    cache: item.totals.cache,
+                    output: item.totals.output
                 )
             }
         }
     }
-
     var body: some View {
         let language = appState.config?.language ?? "cs"
         return VStack(alignment: .leading, spacing: 16) {
-            if let data = appState.data {
+            if let report = appState.report {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L.t("history.all_time", language))
                         .font(.system(size: 10, weight: .semibold))
@@ -994,10 +964,10 @@ struct HistorySectionView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundColor(.secondary)
 
-                        allTimeRow(name: L.t("login.provider_claude", language), totals: data.claude.totals)
+                        allTimeRow(name: L.t("login.provider_claude", language), totals: report.claude.totals)
 
-                        if data.codex.totals.totalTokens > 0 {
-                            allTimeRow(name: L.t("login.provider_codex", language), totals: data.codex.totals)
+                        if let codex = report.codex, codex.totals.total > 0 {
+                            allTimeRow(name: L.t("login.provider_codex", language), totals: codex.totals)
                         }
                     }
                     .padding(10)
@@ -1058,19 +1028,19 @@ struct HistorySectionView: View {
     }
 
     @ViewBuilder
-    private func allTimeRow(name: String, totals: ProviderTotals) -> some View {
+    private func allTimeRow(name: String, totals: UsageTotals) -> some View {
         HStack(spacing: 8) {
             Text(name)
                 .font(.system(size: 11))
                 .frame(width: 60, alignment: .leading)
             Spacer(minLength: 8)
-            Text(appState.formatTokens(totals.inputTokens))
+            Text(appState.formatTokens(totals.input))
                 .frame(width: 65, alignment: .trailing)
-            Text(appState.formatTokens(totals.cacheTokens))
+            Text(appState.formatTokens(totals.cache))
                 .frame(width: 75, alignment: .trailing)
-            Text(appState.formatTokens(totals.outputTokens))
+            Text(appState.formatTokens(totals.output))
                 .frame(width: 70, alignment: .trailing)
-            Text(appState.formatCostInDollars(totals.totalCost))
+            Text(appState.formatCostInDollars(totals.cost))
                 .frame(width: 75, alignment: .trailing)
         }
         .font(.system(size: 11, design: .monospaced))
@@ -1349,9 +1319,9 @@ struct BarSettingsSectionView: View {
         guard let config = appState.config else { return 0 }
         let metric = config.barMetric
 
-        if metric == "weekly", let limits = appState.data?.limits, let weekly = limits.weekly {
+        if metric == "weekly", let limits = appState.report?.limits, let weekly = limits.weekly {
             return weekly.percent
-        } else if metric == "session", let limits = appState.data?.limits, let session = limits.session {
+        } else if metric == "session", let limits = appState.report?.limits, let session = limits.session {
             return session.percent
         }
         return 0
@@ -1539,7 +1509,7 @@ struct BarSettingsSectionView: View {
                     .foregroundColor(.secondary)
 
                 Button(action: {
-                    appState.runCollectScriptAsync()
+                    appState.runCollection()
                 }) {
                     HStack {
                         if appState.isCollecting {
@@ -1700,14 +1670,14 @@ struct NotificationsSectionView: View {
 
     var body: some View {
         let language = appState.config?.language ?? "cs"
-        let hasAnthropicComponents = appState.data?.services.anthropic.components?.isEmpty == false
-        let hasOpenAIComponents = appState.data?.services.openai.components?.isEmpty == false
+        let hasAnthropicComponents = appState.report?.services["anthropic"]?.components.isEmpty == false
+        let hasOpenAIComponents = appState.report?.services["openai"]?.components.isEmpty == false
 
         return VStack(alignment: .leading, spacing: 16) {
             Text(L.t("notifications.title", language))
                 .font(.system(size: 14, weight: .semibold))
 
-            if let data = appState.data, hasAnthropicComponents || hasOpenAIComponents {
+            if appState.report != nil, hasAnthropicComponents || hasOpenAIComponents {
                 VStack(alignment: .leading, spacing: 12) {
                     Picker("", selection: $selectedProvider) {
                         Text(providerLabel("anthropic", language, anthropicEnabledCount))
@@ -1736,7 +1706,7 @@ struct NotificationsSectionView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
                             if selectedProvider == "anthropic" {
-                                if let components = data.services.anthropic.components, !components.isEmpty {
+                                if let components = appState.report?.services["anthropic"]?.components, !components.isEmpty {
                                     ForEach(components, id: \.id) { component in
                                         componentToggleRow(component: component, provider: "anthropic", appState: appState, language: language)
                                     }
@@ -1747,7 +1717,7 @@ struct NotificationsSectionView: View {
                                         .padding(.vertical, 16)
                                 }
                             } else {
-                                if let components = data.services.openai.components, !components.isEmpty {
+                                if let components = appState.report?.services["openai"]?.components, !components.isEmpty {
                                     ForEach(components, id: \.id) { component in
                                         componentToggleRow(component: component, provider: "openai", appState: appState, language: language)
                                     }
@@ -1792,8 +1762,8 @@ struct NotificationsSectionView: View {
     private func selectAllForProvider(_ provider: String, language: String) {
         guard var config = appState.config else { return }
         let components = provider == "anthropic"
-            ? appState.data?.services.anthropic.components ?? []
-            : appState.data?.services.openai.components ?? []
+            ? appState.report?.services["anthropic"]?.components ?? []
+            : appState.report?.services["openai"]?.components ?? []
 
         for component in components {
             let key = "\(provider):\(component.id)"

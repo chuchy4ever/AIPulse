@@ -23,16 +23,13 @@ AIPulse reads your local agent logs and your own account quota. It runs entirely
 - **Both providers** — sign in to Claude Code and Codex separately, from the app
 - **Multi-language** — Czech and English, settable in preferences
 - **Configurable collection** — choose refresh interval (default 5 minutes) and work week length
-- **Fast limits refresh** — dedicated script fetches quota percentages in under a second
-- **One app** — the menu bar app schedules data collection itself; nothing runs when it is quit
+- **Fast limits refresh** — quota percentages refresh in under a second, without a full collection
+- **One app, one language** — everything is Swift inside the app; no scripts, no Python, nothing runs when it is quit
 
 ## Requirements
 
 - macOS 14 or later
 - Xcode command line tools (Swift 5.9+)
-- Node.js 18 or later
-- [`ccusage`](https://github.com/ryoppippi/ccusage) installed globally — `npm install -g ccusage`.
-  AIPulse calls it by name, so `npx` alone is not enough
 - Claude Code installed and logged in
 
 ## Installation
@@ -48,54 +45,53 @@ The script will:
 1. Create `~/.local/share/aipulse/` for data
 2. Migrate data from any old installation
 3. Build the app in release mode
-4. Create the app bundle at `/Applications/AIPulse.app` with the collection scripts in `Contents/Resources/scripts`
+4. Create the app bundle at `/Applications/AIPulse.app`
 5. Code-sign the app with your Apple Development identity (ad-hoc when there is none)
-6. Remove the launchd job and script copies left by older versions
+6. Remove the launchd job, scripts and data files left by older versions
 7. Launch the app
 
 ## How It Works
 
 ```
-Claude Code / Codex
-    ↓
-Local JSONL logs (~/.claude/projects/)
-    ↓
-ccusage (weekly / daily / monthly)
-    ↓
-~/.local/share/aipulse/data.json
-    ↓
-AIPulse app (reads + displays)
-
-OAuth (separate flow):
-Keyed in Keychain (by Claude Code)
-    ↓
-refresh-limits.sh
-    ↓
-api.anthropic.com/api/oauth/usage
-    ↓
-Limits object: session%, weekly%, reset times
+~/.claude/projects/**/*.jsonl        api.anthropic.com/api/oauth/usage
+            ↓                                    ↓
+   ClaudeLogScanner                     LimitsService + TokenKeeper
+   (incremental, line by line)          (Keychain, token refresh)
+            ↓                                    ↓
+            └──────────── Collector (actor) ─────┘
+                               ↓        ← status pages, CLI sign-in state, LiteLLM prices
+                     UsageReport (typed contract)
+                               ↓
+                 ~/.local/share/aipulse/report-v1.json
+                               ↓
+                        menu bar + popover
 ```
+
+The code is a Swift package with two targets. `AIPulseCore` holds everything
+that is not UI, in layers: `Sources/` reads the outside world (logs, Keychain,
+HTTP), `Domain/` is pure functions (calendar, aggregation, prices, limit and
+token rules), `Contract/` is the typed `UsageReport` the UI renders, and
+`Services/` wires them together. `AIPulse` is only the app and its views.
 
 **Collection cycle:**
 
-- The app runs its bundled `collect.sh` at launch and then every N minutes (default 5, user-configurable via app)
-- `collect.sh` calls `ccusage` to parse local logs, fetches service status from status.claude.com and status.openai.com, and writes aggregated JSON to `data.json`
-- App reads `data.json` and renders it; you click the menu bar icon to expand a popover
-- Limits are fetched on-demand via `refresh-limits.sh` (fast, ~1 sec) using OAuth token from Keychain
+- The app collects at launch and then every N minutes (default 5, configurable in the app)
+- Logs are read line by line, and only the part added since the last run, so memory stays in tens of megabytes no matter how large the history grows
+- Costs come from the LiteLLM price list, refreshed once a day, and are computed at aggregation time — a new model gets its price as soon as the list knows it
+- Limits refresh on demand without a full collection; the same actor runs both, so they never overwrite each other
 
 **Privacy and security**
 
-- The app reads only local files: `~/.claude/projects/` (agent logs, via `ccusage`) and its own data directory `~/.local/share/aipulse/`.
-- The only outbound requests are to `api.anthropic.com` (your quota) and `status.claude.com` / `status.openai.com` (service status).
+- The app reads only local files: `~/.claude/projects/` (agent logs) and its own data directory `~/.local/share/aipulse/`.
+- The only outbound requests are to `api.anthropic.com` (your quota), `status.claude.com` / `status.openai.com` (service status) and, once a day, the LiteLLM price list on `raw.githubusercontent.com`.
 - The OAuth token is never written to disk, never logged, and never sent anywhere except Anthropic's own API.
 - No telemetry, no analytics, no third-party services.
 
-**Do not paste `data.json` into a bug report.** It carries your account email,
-organisation id and name, and your full spend history. When you report a
-problem, quote the error message and the relevant lines of `collect.log`
-instead, and strip the `auth` block from anything you attach.
+**Do not paste `report-v1.json` into a bug report.** It carries your sign-in
+state and your full spend history. When you report a problem, quote the error
+message instead, and strip the `auth` block from anything you attach.
 
-**One thing you should know before installing.** To read your quota, AIPulse uses the OAuth token that Claude Code stores in your macOS Keychain — the same credential your own CLI uses. Anthropic's terms cover using a Claude subscription through Anthropic's own products, and a third-party tool reading that token is not clearly within them. The token stays on your machine and is used only to query your own usage, but this is your call to make, not ours. If you are not comfortable with it, the token history features still work without it — only the session and weekly percentages will be unavailable.
+**One thing you should know before installing.** To read your quota, AIPulse signs in to your Claude account with OAuth and keeps its own token in your macOS Keychain (record `AIPulse-credentials`, separate from Claude Code's). Anthropic's terms cover using a Claude subscription through Anthropic's own products, and a third-party tool reading that token is not clearly within them. The token stays on your machine and is used only to query your own usage, but this is your call to make, not ours. If you are not comfortable with it, the token history features still work without it — only the session and weekly percentages will be unavailable.
 
 ## Signing in
 
@@ -103,12 +99,14 @@ Settings → Sign-in has a tile for each provider, and the panel below follows
 whichever one is selected - Claude Code shows the account e-mail and plan, Codex
 shows how it is authenticated and against which account.
 
+Claude signs in in the browser: the app opens the authorization page and waits
+for the redirect on a local port (OAuth with PKCE), so there is nothing to copy
+or paste. The token is renewed automatically before it expires. When it cannot
+be renewed, the app says so once and offers to sign in again; about 24 days after
+a sign-in it reminds you that the sign-in will soon run out.
+
 Codex runs `codex login`, which opens a browser and completes on its own local
-callback; the app polls `codex login status` until it reports success, so there
-is nothing to copy or paste. Claude Code goes through its own CLI flow, which
-still ends by asking you to paste the verification code back into a dialog.
-Both CLIs are located through a login shell, so an install in `~/bin` or through
-nvm is found the same as one in `/usr/local/bin`.
+callback; the app polls `codex login status` until it reports success.
 
 ## Outage alerts
 
@@ -173,27 +171,17 @@ Or from the app: Settings → Sign-in → Log out (removes the OAuth session) �
 ## Troubleshooting
 
 **Everything reads zero, history is empty**
-- Most often `ccusage` is not installed globally: run `ccusage --version`, and if
-  the shell cannot find it, `npm install -g ccusage`
-- `collect.sh` records what failed in `~/.local/share/aipulse/collect.log` and in
-  the `errors` array of `data.json`; the app does not surface that array yet, so
-  read it there
+- Delete `~/.local/share/aipulse/scan-state-v1.json`; the next collection reads all logs from the start
+- The `errors` array in `~/.local/share/aipulse/report-v1.json` says which source failed
 
-**"Data se nepodařilo načíst" / "Could not load data"**
-- Ensure `~/.local/share/aipulse/data.json` exists and is valid JSON
-- Run `cat ~/.local/share/aipulse/data.json | jq .` to validate
-- Run `/Applications/AIPulse.app/Contents/Resources/scripts/collect.sh` manually and check `~/.local/share/aipulse/collect.log`
-
-**No limits showing (percent displays as 0%)**
-- Ensure Claude Code is logged in: `claude auth status`
-- Run `/Applications/AIPulse.app/Contents/Resources/scripts/refresh-limits.sh` manually
+**No limits showing**
+- Sign in again in Settings → Sign-in; the limits come from AIPulse's own sign-in, not from Claude Code's
 
 **Data stopped updating**
 - Collection runs only while AIPulse is running; keep it in Login Items (Settings → General)
 
 **Very old data**
 - Increase the collection frequency in Settings → General → Update every
-- Or run `/Applications/AIPulse.app/Contents/Resources/scripts/collect.sh` manually
 
 ## License
 

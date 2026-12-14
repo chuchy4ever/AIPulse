@@ -1,0 +1,33 @@
+{
+  "status": {
+    "indicator": "minor",
+    "description": "Partially Degraded Service"
+  },
+  "components": [
+    {
+      "id": "o1",
+      "name": "Chat",
+      "status": "operational",
+      "group": false
+    },
+    {
+      "id": "o2",
+      "name": "API",
+      "status": "partial_outage",
+      "group": false
+    },
+    {
+      "id": "o3",
+      "name": "Codex",
+      "status": "operational",
+      "group": true
+    }
+  ],
+  "incidents": [
+    {
+      "name": "Increased latency for Responses",
+      "status": "monitoring",
+      "impact": "minor"
+    }
+  ]
+}

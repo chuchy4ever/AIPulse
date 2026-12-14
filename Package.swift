@@ -7,12 +7,22 @@ let package = Package(
         .macOS(.v14)
     ],
     targets: [
+        .target(
+            name: "AIPulseCore",
+            path: "Sources/AIPulseCore"
+        ),
         .executableTarget(
             name: "AIPulse",
-            dependencies: [],
+            dependencies: ["AIPulseCore"],
             swiftSettings: [
                 .unsafeFlags(["-parse-as-library"])
             ]
-        )
+        ),
+        .testTarget(
+            name: "AIPulseCoreTests",
+            dependencies: ["AIPulseCore"],
+            path: "Tests/AIPulseCoreTests",
+            resources: [.copy("Fixtures")]
+        ),
     ]
 )

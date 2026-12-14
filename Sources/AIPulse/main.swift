@@ -66,7 +66,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         appState?.loadData()
-        appState?.runCollectScriptAsync()
+        appState?.runCollection()
 
         NotificationCenter.default.addObserver(
             self,
@@ -163,11 +163,11 @@ func runSnapshotMode(outputDir: String) {
 
     // Wait for data to load with timeout
     let deadline = Date().addingTimeInterval(10.0)
-    while appState.data == nil && Date() < deadline {
+    while appState.report == nil && Date() < deadline {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }
 
-    guard appState.data != nil else {
+    guard appState.report != nil else {
         fputs("Error: Failed to load data within timeout\n", stderr)
         exit(1)
     }

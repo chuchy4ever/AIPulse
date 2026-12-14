@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AIPulseCore
 
 class ServiceWatcher {
     private let stateFilePath: URL
@@ -13,44 +14,40 @@ class ServiceWatcher {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    func checkAndNotify(data: UsageData, config: Config) {
+    func checkAndNotify(report: UsageReport, config: Config) {
         var previousStates = loadStates()
         var hasChanges = false
 
         // Check Anthropic components
-        if let components = data.services.anthropic.components {
-            for component in components {
-                let key = "anthropic:\(component.id)"
-                let oldStatus = previousStates[key]
-                if oldStatus != component.status {
-                    previousStates[key] = component.status
-                    hasChanges = true
-                }
+        for component in report.services["anthropic"]?.components ?? [] {
+            let key = "anthropic:\(component.id)"
+            let oldStatus = previousStates[key]
+            if oldStatus != component.status {
+                previousStates[key] = component.status
+                hasChanges = true
+            }
 
-                // Only notify if we've seen this component before
-                if let oldStatus = oldStatus, oldStatus != component.status {
-                    if config.notifyServices.contains(key) {
-                        sendNotification(componentName: component.name, fromStatus: oldStatus, toStatus: component.status, language: config.language)
-                    }
+            // Only notify if we've seen this component before
+            if let oldStatus = oldStatus, oldStatus != component.status {
+                if config.notifyServices.contains(key) {
+                    sendNotification(componentName: component.name, fromStatus: oldStatus, toStatus: component.status, language: config.language)
                 }
             }
         }
 
         // Check OpenAI components
-        if let components = data.services.openai.components {
-            for component in components {
-                let key = "openai:\(component.id)"
-                let oldStatus = previousStates[key]
-                if oldStatus != component.status {
-                    previousStates[key] = component.status
-                    hasChanges = true
-                }
+        for component in report.services["openai"]?.components ?? [] {
+            let key = "openai:\(component.id)"
+            let oldStatus = previousStates[key]
+            if oldStatus != component.status {
+                previousStates[key] = component.status
+                hasChanges = true
+            }
 
-                // Only notify if we've seen this component before
-                if let oldStatus = oldStatus, oldStatus != component.status {
-                    if config.notifyServices.contains(key) {
-                        sendNotification(componentName: component.name, fromStatus: oldStatus, toStatus: component.status, language: config.language)
-                    }
+            // Only notify if we've seen this component before
+            if let oldStatus = oldStatus, oldStatus != component.status {
+                if config.notifyServices.contains(key) {
+                    sendNotification(componentName: component.name, fromStatus: oldStatus, toStatus: component.status, language: config.language)
                 }
             }
         }
@@ -76,46 +73,7 @@ class ServiceWatcher {
             statusText = L.t("status.unknown", language)
         }
 
-        deliver(title: "AIPulse", subtitle: headline, body: statusText)
-    }
-
-    /// Runs the AppleScript in-process instead of shelling out to osascript, so
-    /// macOS credits the alert to this bundle and shows its icon rather than
-    /// whatever binary ran the script. Must stay on the main thread.
-    private func deliver(title: String, subtitle: String, body: String) {
-        var script = "display notification \"\(escapeApplescript(body))\""
-        script += " with title \"\(escapeApplescript(title))\""
-        if !subtitle.isEmpty {
-            script += " subtitle \"\(escapeApplescript(subtitle))\""
-        }
-
-        let run = {
-            var error: NSDictionary?
-            NSAppleScript(source: script)?.executeAndReturnError(&error)
-            if let error = error {
-                fputs("notification failed: \(error)\n", stderr)
-            }
-        }
-
-        if Thread.isMainThread {
-            run()
-        } else {
-            DispatchQueue.main.async(execute: run)
-        }
-    }
-
-    private func escapeApplescript(_ text: String) -> String {
-        var result = ""
-        for char in text {
-            if char == "\\" {
-                result.append("\\\\")
-            } else if char == "\"" {
-                result.append("\\\"")
-            } else {
-                result.append(char)
-            }
-        }
-        return result
+        Notifier.deliver(title: "AIPulse", subtitle: headline, body: statusText)
     }
 
     private func loadStates() -> [String: String] {

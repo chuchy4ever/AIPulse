@@ -3,7 +3,6 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="$HOME/.local/share/aipulse"
-SCRIPTS_DIR="$REPO_DIR/scripts"
 APPS_DIR="/Applications"
 APP_NAME="AIPulse"
 BUNDLE_ID="cz.chuchy.aipulse"
@@ -22,10 +21,6 @@ if [[ -d "$HOME/.local/share/usagebar" ]]; then
     if [[ -f "$HOME/.local/share/usagebar/config.json" ]] && [[ ! -f "$DATA_DIR/config.json" ]]; then
         cp "$HOME/.local/share/usagebar/config.json" "$DATA_DIR/config.json"
         echo "   - config.json migrated"
-    fi
-    if [[ -f "$HOME/.local/share/usagebar/data.json" ]] && [[ ! -f "$DATA_DIR/data.json" ]]; then
-        cp "$HOME/.local/share/usagebar/data.json" "$DATA_DIR/data.json"
-        echo "   - data.json migrated"
     fi
     echo "   - Old folder kept at ~/.local/share/usagebar (not deleted)"
 else
@@ -63,7 +58,9 @@ launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
 rm -f "$DATA_DIR/collect.sh" "$DATA_DIR/ensure-token.sh" "$DATA_DIR/login.py" \
       "$DATA_DIR/oauth-login.py" "$DATA_DIR/refresh-limits.sh" "$DATA_DIR/apply-limits.py" \
-      "$DATA_DIR/fetch-usage.py" "$DATA_DIR/set-interval.sh"
+      "$DATA_DIR/fetch-usage.py" "$DATA_DIR/set-interval.sh" "$DATA_DIR/usage.py"
+rm -f "$DATA_DIR/data.json" "$DATA_DIR/usage-state.json" "$DATA_DIR/.tmp."* \
+      "$DATA_DIR/.lock" "$DATA_DIR/.token-lock" "$DATA_DIR/collect.log" "$DATA_DIR/login.log"
 rm -rf "$DATA_DIR/__pycache__"
 
 # 4. Stop old app if running
@@ -127,23 +124,9 @@ PLIST
 
 echo "   - Bundle created at $APP_BUNDLE"
 
-# 7. Copy scripts into the app bundle
-echo "7. Installing scripts into the app bundle..."
-BUNDLE_SCRIPTS_DIR="$APP_BUNDLE/Contents/Resources/scripts"
-mkdir -p "$BUNDLE_SCRIPTS_DIR"
-for script in collect.sh ensure-token.sh login.py oauth-login.py refresh-limits.sh apply-limits.py fetch-usage.py; do
-    # A missing script leaves a half-working install behind, so stop instead of warning.
-    if [[ ! -f "$SCRIPTS_DIR/$script" ]]; then
-        echo "ERROR: $SCRIPTS_DIR/$script not found"
-        exit 1
-    fi
-    cp "$SCRIPTS_DIR/$script" "$BUNDLE_SCRIPTS_DIR/$script"
-    chmod +x "$BUNDLE_SCRIPTS_DIR/$script"
-    echo "   - $script installed"
-done
-
-# 8. Sign the app
-echo "8. Code-signing application..."
+# 7. Sign the app
+echo "7. Code-signing application..."
+rm -rf "$APP_BUNDLE/Contents/Resources/scripts"
 # App icon
 if [ -f "$REPO_DIR/Resources/AIPulse.icns" ]; then
   mkdir -p "$APP_BUNDLE/Contents/Resources"
@@ -161,8 +144,8 @@ echo "   - Signing identity: ${IDENTITY:-ad-hoc, the keychain may ask again afte
 codesign --force --deep --sign "${IDENTITY:--}" "$APP_BUNDLE"
 echo "   - Signed"
 
-# 9. Launch the app
-echo "9. Launching application..."
+# 8. Launch the app
+echo "8. Launching application..."
 open "$APP_BUNDLE"
 sleep 2
 
@@ -173,8 +156,8 @@ else
     exit 1
 fi
 
-# 10. Verify config migration
-echo "10. Verifying configuration..."
+# 9. Verify config migration
+echo "9. Verifying configuration..."
 if [[ -f "$DATA_DIR/config.json" ]]; then
     echo "   - Configuration file found"
     if grep -q '"workDays"' "$DATA_DIR/config.json"; then
@@ -191,7 +174,6 @@ echo "=== Installation Complete ==="
 echo ""
 echo "Application: $APP_BUNDLE"
 echo "Data directory: $DATA_DIR"
-echo "Scripts location: $BUNDLE_SCRIPTS_DIR"
 echo ""
 echo "Next steps:"
 echo "  • AIPulse is now installed and running"
