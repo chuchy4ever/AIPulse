@@ -8,7 +8,7 @@ public struct CollectorDependencies: Sendable {
     public var claudeAuth: @Sendable () async -> ProviderAuth
     public var claudeProfile: @Sendable () async -> ClaudeProfile?
     public var codexAuth: @Sendable () async -> ProviderAuth
-    public var signOut: @Sendable () async -> Void
+    public var signOut: @Sendable () async -> Bool
     public var now: @Sendable () -> Date
 
     public static func live(timeZone: TimeZone = .current) -> CollectorDependencies {
@@ -48,11 +48,17 @@ public struct CollectorDependencies: Sendable {
                 await CLIAuthProbe().codex()
             },
             signOut: {
-                try? KeychainCredentialStore().delete()
+                await keeper.forget()
+                do {
+                    try KeychainCredentialStore().delete()
+                } catch {
+                    return false
+                }
                 let dataDirectory = CorePaths.tokenDeadMarker.deletingLastPathComponent()
                 for name in [".signed-in-at", ".token-dead", ".token-alert"] {
                     try? FileManager.default.removeItem(at: dataDirectory.appendingPathComponent(name))
                 }
+                return true
             },
             now: {
                 Date()
@@ -91,6 +97,7 @@ public actor Collector {
     private var cached: UsageReport?
     private var queue: Task<Void, Never>?
     private var collecting: Task<UsageReport, Never>?
+    private var profile: (value: ClaudeProfile, fetchedAt: Date)?
 
     public init(dependencies: CollectorDependencies, store: ReportStore, periods: Periods, historyDays: Int = 120) {
         self.dependencies = dependencies
@@ -118,10 +125,9 @@ public actor Collector {
         }.value
     }
 
-    public func signOut() async -> UsageReport {
+    public func signOut() async -> (report: UsageReport, removed: Bool) {
         await enqueue {
-            await self.dependencies.signOut()
-            return await self.gather()
+            await self.performSignOut()
         }.value
     }
 
@@ -145,11 +151,21 @@ public actor Collector {
         collecting = nil
     }
 
+    private func performSignOut() async -> (report: UsageReport, removed: Bool) {
+        let removed = await dependencies.signOut()
+        if removed {
+            profile = nil
+        }
+        let report = await gather()
+        return (report, removed)
+    }
+
     private func gather() async -> UsageReport {
         let now = dependencies.now()
         let today = periods.dayKey(now)
         let since = periods.dayKey(now.addingTimeInterval(-TimeInterval(historyDays) * 86_400))
         let previousLimits = latest()?.limits
+        let previousClaudeAuth = latest()?.auth["claude"]
 
         async let pricing = dependencies.prices()
         async let limitsState = dependencies.limits(previousLimits)
@@ -185,17 +201,8 @@ public actor Collector {
             errors.append(ReportError(source: "status.openai", message: "unavailable"))
         }
 
-        var claudeAuthState = await claudeAuth
-        claudeAuthState.loggedIn = !(limits.stale == .authExpired || limits.stale == .noToken)
-        claudeAuthState.method = "AIPulse"
-        if claudeAuthState.loggedIn {
-            let profile = await dependencies.claudeProfile()
-            claudeAuthState.email = profile?.email ?? claudeAuthState.email
-            claudeAuthState.subscriptionType = profile?.plan ?? claudeAuthState.subscriptionType
-        } else {
-            claudeAuthState.email = nil
-            claudeAuthState.subscriptionType = nil
-        }
+        let baseClaudeAuth = await claudeAuth
+        let claudeAuthState = await self.claudeAuth(base: baseClaudeAuth, limits: limits, previous: previousClaudeAuth)
         let codexAuthState = await codexAuth
         var report = UsageReport(
             schemaVersion: UsageReport.schemaVersion,
@@ -221,11 +228,40 @@ public actor Collector {
         return report
     }
 
+    private func claudeAuth(base: ProviderAuth, limits: LimitsState, previous: ProviderAuth?) async -> ProviderAuth {
+        var auth = base
+        auth.loggedIn = !(limits.stale == .authExpired || limits.stale == .noToken)
+        auth.method = "AIPulse"
+        guard auth.loggedIn else {
+            profile = nil
+            auth.email = nil
+            auth.subscriptionType = nil
+            return auth
+        }
+        let now = dependencies.now()
+        let fresh = profile.map { now.timeIntervalSince($0.fetchedAt) <= 86_400 } ?? false
+        if !fresh || previous?.loggedIn != true {
+            if let fetched = await dependencies.claudeProfile() {
+                profile = (fetched, now)
+            }
+        }
+        let previousLoggedIn = previous?.loggedIn == true
+        auth.email = profile?.value.email ?? (previousLoggedIn ? previous?.email : nil)
+        auth.subscriptionType = profile?.value.plan ?? (previousLoggedIn ? previous?.subscriptionType : nil)
+        return auth
+    }
+
     private func refreshNow() async -> UsageReport? {
         guard var report = latest() else {
             return nil
         }
-        report.limits = await dependencies.limits(report.limits)
+        let limits = await dependencies.limits(report.limits)
+        report.limits = limits
+        report.auth["claude"] = await claudeAuth(
+            base: report.auth["claude"] ?? ProviderAuth(loggedIn: false, email: nil, subscriptionType: nil, method: nil, account: nil),
+            limits: limits,
+            previous: report.auth["claude"]
+        )
         report.generatedAt = Self.timestamp(dependencies.now())
         do {
             try store.save(report)

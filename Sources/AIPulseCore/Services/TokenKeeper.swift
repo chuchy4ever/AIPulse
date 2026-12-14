@@ -20,6 +20,10 @@ public actor TokenKeeper {
         self.now = now
     }
 
+    public func forget() {
+        pending = nil
+    }
+
     public func validAccessToken() async -> Result<String, LimitsStale> {
         guard let snapshot = snapshot() else { return .failure(.failed) }
         if let result = immediate(snapshot) {

@@ -10,10 +10,14 @@ public struct ClaudeUsageService {
     }
 
     public func daily(since: String, prices: PriceTable, rebuild: Bool = false) throws -> [DailyUsage] {
-        var state = rebuild ? ScanState() : ScanState.load(from: stateFile)
+        var state = ScanState()
+        if !rebuild {
+            state = ScanState.load(from: stateFile)
+            restoreFromBackupIfEmpty(&state)
+        }
         scanner.scan(state: &state, since: since)
         try state.save(to: stateFile)
-        backupStateIfStale()
+        backupStateIfStale(days: state.days.count)
         return state.days
             .filter { $0.key >= since }
             .sorted { $0.key < $1.key }
@@ -31,10 +35,23 @@ public struct ClaudeUsageService {
             }
     }
 
-    private func backupStateIfStale() {
+    private func restoreFromBackupIfEmpty(_ state: inout ScanState) {
+        let backup = stateFile.appendingPathExtension("bak")
+        guard state.days.isEmpty, FileManager.default.fileExists(atPath: backup.path) else {
+            return
+        }
+        let saved = ScanState.load(from: backup)
+        state.days = saved.days
+        state.seen = saved.seen
+    }
+
+    private func backupStateIfStale(days: Int) {
         let backup = stateFile.appendingPathExtension("bak")
         if let modified = (try? FileManager.default.attributesOfItem(atPath: backup.path))?[.modificationDate] as? Date,
            Date().timeIntervalSince(modified) < 86_400 {
+            return
+        }
+        guard days >= ScanState.load(from: backup).days.count else {
             return
         }
         try? AtomicWrite.write(Data(contentsOf: stateFile), to: backup)

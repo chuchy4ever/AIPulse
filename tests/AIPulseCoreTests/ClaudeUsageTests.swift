@@ -189,6 +189,66 @@ final class ClaudeUsageTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(FileManager.default.attributesOfItem(atPath: backup.path)[.modificationDate] as? Date), backupDate)
     }
 
+    func testLongAssistantLineWithUsageAtEndIsCounted() throws {
+        let padding = String(repeating: "A", count: 10 << 20)
+        let line = "{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T12:00:00Z\",\"requestId\":\"r1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":\""
+            + padding
+            + "\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"cache_creation_input_tokens\":3000,\"cache_read_input_tokens\":10000}}}"
+        try write("p1/main.jsonl", line)
+        XCTAssertEqual(try daily().first?.tokens, TokenCounts(input: 1000, output: 200, cacheCreation: 3000, cacheRead: 10000))
+    }
+
+    func testEmptyStateRestoresDaysFromBackupWithoutDoubleCounting() throws {
+        try write("p1/main.jsonl", record("2026-12-10T12:00:00Z", "claude-opus-5-5", usageA, id: "m1", requestId: "r1"))
+        let oneInput = TokenCounts(input: 1, output: 0, cacheCreation: 0, cacheRead: 0)
+        let backup = ScanState(
+            files: [:],
+            days: [
+                "2026-12-02": ["claude-opus-5-5": oneInput],
+                "2026-12-03": ["claude-opus-5-5": oneInput],
+                "2026-12-04": ["claude-opus-5-5": oneInput],
+                "2026-12-05": ["claude-opus-5-5": oneInput],
+                "2026-12-10": ["claude-opus-5-5": TokenCounts(input: 1000, output: 200, cacheCreation: 3000, cacheRead: 10000)],
+            ],
+            seen: ["2026-12-10": ["m1:r1"]]
+        )
+        try backup.save(to: root.appendingPathComponent("state.json.bak"))
+
+        assertDays(try daily(), [
+            DailyUsage(day: "2026-12-02", models: [ModelUsage(model: "claude-opus-5-5", tokens: oneInput, cost: 0.00001)]),
+            DailyUsage(day: "2026-12-03", models: [ModelUsage(model: "claude-opus-5-5", tokens: oneInput, cost: 0.00001)]),
+            DailyUsage(day: "2026-12-04", models: [ModelUsage(model: "claude-opus-5-5", tokens: oneInput, cost: 0.00001)]),
+            DailyUsage(day: "2026-12-05", models: [ModelUsage(model: "claude-opus-5-5", tokens: oneInput, cost: 0.00001)]),
+            DailyUsage(day: "2026-12-10", models: [
+                ModelUsage(model: "claude-opus-5-5", tokens: TokenCounts(input: 1000, output: 200, cacheCreation: 3000, cacheRead: 10000), cost: 0.0675),
+            ]),
+        ])
+    }
+
+    func testStaleBackupWithMoreDaysIsNotOverwrittenByLessHistory() throws {
+        let stateFile = root.appendingPathComponent("state.json")
+        let backupFile = root.appendingPathComponent("state.json.bak")
+        let oneInput = TokenCounts(input: 1, output: 0, cacheCreation: 0, cacheRead: 0)
+        try ScanState(
+            files: [:],
+            days: [
+                "2026-12-02": ["claude-opus-5-5": oneInput],
+                "2026-12-03": ["claude-opus-5-5": oneInput],
+                "2026-12-04": ["claude-opus-5-5": oneInput],
+                "2026-12-05": ["claude-opus-5-5": oneInput],
+                "2026-12-10": ["claude-opus-5-5": oneInput],
+            ],
+            seen: [:]
+        ).save(to: backupFile)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 86_400)], ofItemAtPath: backupFile.path)
+        let originalBackup = try Data(contentsOf: backupFile)
+        try ScanState(files: [:], days: ["2026-12-10": ["claude-opus-5-5": oneInput]], seen: [:]).save(to: stateFile)
+
+        _ = try daily()
+
+        XCTAssertEqual(try Data(contentsOf: backupFile), originalBackup)
+    }
+
     private func daily(
         prices: PriceTable? = nil,
         rebuild: Bool = false,

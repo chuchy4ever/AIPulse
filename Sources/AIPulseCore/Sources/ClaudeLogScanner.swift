@@ -4,6 +4,7 @@ public struct ClaudeLogScanner {
     private static let chunkSize = 1 << 20
     private static let newline: UInt8 = 0x0A
     private static let usageMark = Data("\"usage\"".utf8)
+    private static let userMark = Data("\"type\":\"user\"".utf8)
     private static let skipThreshold = 8 << 20
     private static let probeSize = 4096
     private static let syntheticModel = "<synthetic>"
@@ -36,17 +37,24 @@ public struct ClaudeLogScanner {
             if let saved = state.files[key], size >= saved.offset, canResume(url, at: saved.offset) {
                 start = saved.offset
             }
-            var fileDays = days
-            var fileSeen = seen
+            var fileDays: [String: [String: TokenCounts]] = [:]
+            var fileSeen: [String: Set<String>] = [:]
             do {
                 let offset = try readCompleteLines(of: url, from: start) { line in
                     guard line.range(of: Self.usageMark) != nil else {
                         return
                     }
-                    add(line: line, since: since, decoder: decoder, days: &fileDays, seen: &fileSeen)
+                    add(line: line, since: since, decoder: decoder, seen: seen, days: &fileDays, fileSeen: &fileSeen)
                 }
-                days = fileDays
-                seen = fileSeen
+                for (day, models) in fileDays {
+                    for (model, tokens) in models {
+                        let current = days[day, default: [:]][model, default: .zero]
+                        days[day, default: [:]][model] = current + tokens
+                    }
+                }
+                for (day, keys) in fileSeen {
+                    seen[day, default: []].formUnion(keys)
+                }
                 files[key] = FileMark(size: size, mtime: modified.timeIntervalSince1970, offset: offset)
             } catch {
                 files[key] = state.files[key]
@@ -122,7 +130,9 @@ public struct ClaudeLogScanner {
                 let removed = lineStart - pending.startIndex
                 pending.removeSubrange(pending.startIndex..<lineStart)
                 searchFrom -= removed
-                if pending.count > Self.skipThreshold, pending.prefix(Self.probeSize).range(of: Self.usageMark) == nil {
+                if pending.count > Self.skipThreshold,
+                   pending.prefix(Self.probeSize).range(of: Self.usageMark) == nil,
+                   pending.prefix(Self.probeSize).range(of: Self.userMark) != nil {
                     skipped = pending.count
                     pending = Data()
                     searchFrom = pending.startIndex
@@ -141,8 +151,9 @@ public struct ClaudeLogScanner {
         line: Data,
         since: String,
         decoder: JSONDecoder,
+        seen: [String: Set<String>],
         days: inout [String: [String: TokenCounts]],
-        seen: inout [String: Set<String>]
+        fileSeen: inout [String: Set<String>]
     ) {
         guard
             let record = try? decoder.decode(LogRecord.self, from: line),
@@ -158,10 +169,10 @@ public struct ClaudeLogScanner {
         }
         if let messageId = message.id, !messageId.isEmpty, let requestId = record.requestId, !requestId.isEmpty {
             let key = "\(messageId):\(requestId)"
-            if seen[day, default: []].contains(key) {
+            if seen[day]?.contains(key) == true || fileSeen[day]?.contains(key) == true {
                 return
             }
-            seen[day, default: []].insert(key)
+            fileSeen[day, default: []].insert(key)
         }
         let tokens = TokenCounts(
             input: usage.inputTokens ?? 0,

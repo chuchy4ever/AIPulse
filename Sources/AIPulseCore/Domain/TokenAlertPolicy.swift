@@ -16,7 +16,7 @@ public struct TokenAlertState: Equatable, Sendable {
 }
 
 public enum TokenAlertPolicy {
-    public static func decide(signedOut: Bool, state: TokenAlertState, now: Date) -> (alerts: [TokenAlert], newState: TokenAlertState) {
+    public static func decide(signedOut: Bool, state: TokenAlertState) -> (alerts: [TokenAlert], newState: TokenAlertState) {
         var newState = state
         var alerts: [TokenAlert] = []
         if signedOut && !state.alertShown {

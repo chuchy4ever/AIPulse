@@ -171,6 +171,20 @@ final class TokenTests: XCTestCase {
         XCTAssertEqual(second, .success("at-new"))
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
+
+    func testForgetDropsUnsavedTokenSoNextCallRefreshesAgain() async throws {
+        let store = FailingSaveStore(credentials: credentials(expiresIn: 60))
+        StubURLProtocol.install { request in
+            StubURLProtocol.reply(200, Data(#"{"access_token":"at-new","refresh_token":"R2","expires_in":3600}"#.utf8), for: request)
+        }
+        let keeper = TokenKeeper(store: store, client: OAuthTokenClient(session: StubURLProtocol.session(), retryDelay: .zero), deadMarker: marker, now: { self.now })
+        let first = await keeper.validAccessToken()
+        await keeper.forget()
+        let second = await keeper.validAccessToken()
+        XCTAssertEqual(first, .success("at-new"))
+        XCTAssertEqual(second, .success("at-new"))
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+    }
 }
 
 private final class FailingSaveStore: CredentialStore, @unchecked Sendable {

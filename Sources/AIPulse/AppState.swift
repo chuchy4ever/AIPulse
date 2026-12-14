@@ -320,7 +320,7 @@ class AppState: ObservableObject {
         let dir = CorePaths.signedInFile.deletingLastPathComponent()
         let state = TokenAlertPolicy.loadState(dataDirectory: dir)
         let signedOut = limits.stale == .authExpired || (limits.stale == .noToken && state.signedInAt != nil)
-        let decision = TokenAlertPolicy.decide(signedOut: signedOut, state: state, now: Date())
+        let decision = TokenAlertPolicy.decide(signedOut: signedOut, state: state)
         TokenAlertPolicy.save(decision.newState, dataDirectory: dir)
         let language = config?.language ?? "cs"
 
@@ -365,11 +365,11 @@ class AppState: ObservableObject {
 
     func logout(completion: @escaping (Bool, String?) -> Void) {
         Task {
-            let report = await self.collector.signOut()
+            let result = await self.collector.signOut()
             await MainActor.run {
-                self.report = report
+                self.report = result.report
                 self.updateBarDisplay()
-                completion(true, nil)
+                completion(result.removed, result.removed ? nil : L.t("error.unknown", self.config?.language ?? "cs"))
             }
         }
     }
