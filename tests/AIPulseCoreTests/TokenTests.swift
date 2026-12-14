@@ -153,6 +153,12 @@ final class TokenTests: XCTestCase {
         XCTAssertEqual(try store.load(), saved)
     }
 
+    func testInMemoryStoreDeleteClearsCredentials() throws {
+        let store = InMemoryCredentialStore(credentials: credentials(expiresIn: 3600))
+        try store.delete()
+        XCTAssertNil(try store.load())
+    }
+
     func testFailedSaveKeepsRefreshedTokenWithoutSecondRefresh() async throws {
         let store = FailingSaveStore(credentials: credentials(expiresIn: 60))
         StubURLProtocol.install { request in
@@ -180,5 +186,9 @@ private final class FailingSaveStore: CredentialStore, @unchecked Sendable {
 
     func save(_ credentials: OAuthCredentials) throws {
         throw CredentialStoreError.unreadable
+    }
+
+    func delete() throws {
+        try inner.delete()
     }
 }

@@ -720,13 +720,15 @@ struct LoginSectionView: View {
                 }
 
                 if activeProvider == "claude" {
-                    if auth.loggedIn, let email = auth.email {
+                    if auth.loggedIn {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L.t("login.email_label", language))
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                            Text(email)
-                                .font(.system(size: 11, design: .monospaced))
+                            if let email = auth.email {
+                                Text(L.t("login.email_label", language))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                Text(email)
+                                    .font(.system(size: 11, design: .monospaced))
+                            }
 
                             if let subType = auth.subscriptionType {
                                 Text(L.t("login.subscription_label", language))

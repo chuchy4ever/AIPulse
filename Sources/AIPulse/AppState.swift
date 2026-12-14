@@ -364,60 +364,12 @@ class AppState: ObservableObject {
     }
 
     func logout(completion: @escaping (Bool, String?) -> Void) {
-        let findClaudeProcess = Process()
-        findClaudeProcess.executableURL = URL(fileURLWithPath: "/bin/sh")
-        findClaudeProcess.arguments = ["-lc", "command -v claude"]
-
-        let findPipe = Pipe()
-        findClaudeProcess.standardOutput = findPipe
-        findClaudeProcess.standardError = Pipe()
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try findClaudeProcess.run()
-                findClaudeProcess.waitUntilExit()
-
-                let data = findPipe.fileHandleForReading.readDataToEndOfFile()
-                let claudePath = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                guard let claudePath = claudePath, !claudePath.isEmpty else {
-                    let lang = self.config?.language ?? "cs"
-                    let errorMsg = L.t("error.claude_not_found", lang)
-                    DispatchQueue.main.async {
-                        completion(false, errorMsg)
-                    }
-                    return
-                }
-
-                let logoutProcess = Process()
-                logoutProcess.executableURL = URL(fileURLWithPath: claudePath)
-                logoutProcess.arguments = ["auth", "logout"]
-
-                let errorPipe = Pipe()
-                logoutProcess.standardError = errorPipe
-
-                try logoutProcess.run()
-                logoutProcess.waitUntilExit()
-
-                if logoutProcess.terminationStatus == 0 {
-                    DispatchQueue.main.async {
-                        self.loadData()
-                        completion(true, nil)
-                    }
-                } else {
-                    let lang = self.config?.language ?? "cs"
-                    let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errorText = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let errorMsg = errorText.isEmpty ? L.t("error.unknown", lang) : errorText
-                    DispatchQueue.main.async {
-                        completion(false, errorMsg)
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(false, error.localizedDescription)
-                }
+        Task {
+            let report = await self.collector.signOut()
+            await MainActor.run {
+                self.report = report
+                self.updateBarDisplay()
+                completion(true, nil)
             }
         }
     }

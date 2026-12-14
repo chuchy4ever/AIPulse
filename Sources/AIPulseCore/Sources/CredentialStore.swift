@@ -14,6 +14,7 @@ public struct OAuthCredentials: Codable, Equatable, Sendable {
 public protocol CredentialStore: Sendable {
     func load() throws -> OAuthCredentials?
     func save(_ credentials: OAuthCredentials) throws
+    func delete() throws
 }
 
 public enum CredentialStoreError: Error, Equatable {
@@ -62,6 +63,22 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
+    public func delete() throws {
+        guard let existing = try readData() else { return }
+        guard var record = try JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+            throw CredentialStoreError.unreadable
+        }
+        record["claudeAiOauth"] = nil
+        if record.isEmpty {
+            let status = SecItemDelete(baseQuery() as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw CredentialStoreError.keychain(status) }
+        } else {
+            let payload = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+            let status = SecItemUpdate(baseQuery() as CFDictionary, [kSecValueData as String: payload] as CFDictionary)
+            guard status == errSecSuccess else { throw CredentialStoreError.keychain(status) }
+        }
+    }
+
     private func baseQuery() -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -99,5 +116,9 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 
     public func save(_ credentials: OAuthCredentials) throws {
         lock.withLock { self.credentials = credentials }
+    }
+
+    public func delete() throws {
+        lock.withLock { credentials = nil }
     }
 }

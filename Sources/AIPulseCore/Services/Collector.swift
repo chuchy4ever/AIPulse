@@ -6,7 +6,9 @@ public struct CollectorDependencies: Sendable {
     public var limits: @Sendable (_ previous: LimitsState?) async -> LimitsState
     public var status: @Sendable (_ url: URL) async -> ServiceStatus?
     public var claudeAuth: @Sendable () async -> ProviderAuth
+    public var claudeProfile: @Sendable () async -> ClaudeProfile?
     public var codexAuth: @Sendable () async -> ProviderAuth
+    public var signOut: @Sendable () async -> Void
     public var now: @Sendable () -> Date
 
     public static func live(timeZone: TimeZone = .current) -> CollectorDependencies {
@@ -38,8 +40,19 @@ public struct CollectorDependencies: Sendable {
             claudeAuth: {
                 await CLIAuthProbe().claude()
             },
+            claudeProfile: {
+                guard case .success(let token) = await keeper.validAccessToken() else { return nil }
+                return await OAuthProfileClient().fetch(accessToken: token)
+            },
             codexAuth: {
                 await CLIAuthProbe().codex()
+            },
+            signOut: {
+                try? KeychainCredentialStore().delete()
+                let dataDirectory = CorePaths.tokenDeadMarker.deletingLastPathComponent()
+                for name in [".signed-in-at", ".token-dead", ".token-alert"] {
+                    try? FileManager.default.removeItem(at: dataDirectory.appendingPathComponent(name))
+                }
             },
             now: {
                 Date()
@@ -102,6 +115,13 @@ public actor Collector {
     public func refreshLimits() async -> UsageReport? {
         await enqueue {
             await self.refreshNow()
+        }.value
+    }
+
+    public func signOut() async -> UsageReport {
+        await enqueue {
+            await self.dependencies.signOut()
+            return await self.gather()
         }.value
     }
 
@@ -168,6 +188,14 @@ public actor Collector {
         var claudeAuthState = await claudeAuth
         claudeAuthState.loggedIn = !(limits.stale == .authExpired || limits.stale == .noToken)
         claudeAuthState.method = "AIPulse"
+        if claudeAuthState.loggedIn {
+            let profile = await dependencies.claudeProfile()
+            claudeAuthState.email = profile?.email ?? claudeAuthState.email
+            claudeAuthState.subscriptionType = profile?.plan ?? claudeAuthState.subscriptionType
+        } else {
+            claudeAuthState.email = nil
+            claudeAuthState.subscriptionType = nil
+        }
         let codexAuthState = await codexAuth
         var report = UsageReport(
             schemaVersion: UsageReport.schemaVersion,

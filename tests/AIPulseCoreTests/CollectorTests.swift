@@ -89,7 +89,9 @@ final class CollectorTests: XCTestCase {
         prices: @escaping @Sendable () async -> (PriceTable, ReportError?) = { (PriceTable(prices: [:]), nil) },
         limits: @escaping @Sendable (LimitsState?) async -> LimitsState = { _ in LimitsState() },
         openai: ServiceStatus? = CollectorTests.openaiStatus,
-        claudeAuth: ProviderAuth = CollectorTests.claudeAuth
+        claudeAuth: ProviderAuth = CollectorTests.claudeAuth,
+        claudeProfile: @escaping @Sendable () async -> ClaudeProfile? = { nil },
+        signOut: @escaping @Sendable () async -> Void = {}
     ) -> CollectorDependencies {
         let anthropic = CollectorTests.anthropicStatus
         let clock = self.clock
@@ -101,7 +103,9 @@ final class CollectorTests: XCTestCase {
                 url == StatusPageClient.anthropic ? anthropic : openai
             },
             claudeAuth: { claudeAuth },
+            claudeProfile: claudeProfile,
             codexAuth: { CollectorTests.codexAuth },
+            signOut: signOut,
             now: { clock.value }
         )
     }
@@ -148,8 +152,64 @@ final class CollectorTests: XCTestCase {
 
         XCTAssertEqual(
             report.auth["claude"],
-            ProviderAuth(loggedIn: false, email: nil, subscriptionType: "max", method: "AIPulse", account: nil)
+            ProviderAuth(loggedIn: false, email: nil, subscriptionType: nil, method: "AIPulse", account: nil)
         )
+    }
+
+    func testLoggedInTakesEmailAndPlanFromProfile() async {
+        let collector = Collector(
+            dependencies: dependencies(claudeProfile: { ClaudeProfile(email: "p@example.com", plan: "Max") }),
+            store: store,
+            periods: periods
+        )
+
+        let report = await collector.collect()
+
+        XCTAssertEqual(
+            report.auth["claude"],
+            ProviderAuth(loggedIn: true, email: "p@example.com", subscriptionType: "Max", method: "AIPulse", account: nil)
+        )
+    }
+
+    func testLoggedOutSkipsProfileRequest() async {
+        let profileCalls = Locked(0)
+        let collector = Collector(
+            dependencies: dependencies(
+                limits: { _ in LimitsState(stale: .noToken) },
+                claudeProfile: {
+                    profileCalls.mutate { $0 += 1 }
+                    return ClaudeProfile(email: "p@example.com", plan: "Max")
+                }
+            ),
+            store: store,
+            periods: periods
+        )
+
+        let report = await collector.collect()
+
+        XCTAssertEqual(profileCalls.value, 0)
+        XCTAssertNil(report.auth["claude"]?.email)
+    }
+
+    func testSignOutRunsDependencyAndReturnsLoggedOutReport() async {
+        let signOutCalls = Locked(0)
+        let collector = Collector(
+            dependencies: dependencies(
+                limits: { _ in LimitsState(stale: .noToken) },
+                signOut: { signOutCalls.mutate { $0 += 1 } }
+            ),
+            store: store,
+            periods: periods
+        )
+
+        let report = await collector.signOut()
+
+        XCTAssertEqual(signOutCalls.value, 1)
+        XCTAssertEqual(
+            report.auth["claude"],
+            ProviderAuth(loggedIn: false, email: nil, subscriptionType: nil, method: "AIPulse", account: nil)
+        )
+        XCTAssertEqual(store.load(), report)
     }
 
     func testClaudeLoggedInFollowsAIPulseWhenCLIProbeSaysOut() async {

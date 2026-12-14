@@ -48,6 +48,31 @@ final class SourcesTests: XCTestCase {
         XCTAssertNil(failed)
     }
 
+    func testProfileParsesEmailAndDisplayPlanAndSendsUserAgent() async {
+        var userAgent: String?
+        StubURLProtocol.install { request in
+            userAgent = request.value(forHTTPHeaderField: "User-Agent")
+            return StubURLProtocol.reply(200, Data(#"{"account":{"email":"a@b.c"},"organization":{"plan_display_name":"Max","organization_type":"claude_max"}}"#.utf8), for: request)
+        }
+        let profile = await OAuthProfileClient(session: StubURLProtocol.session()).fetch(accessToken: "at")
+        XCTAssertEqual(profile, ClaudeProfile(email: "a@b.c", plan: "Max"))
+        XCTAssertEqual(userAgent?.hasPrefix("claude-cli/"), true)
+    }
+
+    func testProfileFallsBackToOrganizationType() async {
+        StubURLProtocol.install { request in
+            StubURLProtocol.reply(200, Data(#"{"account":{"email":"a@b.c"},"organization":{"organization_type":"claude_max"}}"#.utf8), for: request)
+        }
+        let profile = await OAuthProfileClient(session: StubURLProtocol.session()).fetch(accessToken: "at")
+        XCTAssertEqual(profile, ClaudeProfile(email: "a@b.c", plan: "claude_max"))
+    }
+
+    func testProfileUnauthorizedIsNil() async {
+        StubURLProtocol.install { request in StubURLProtocol.reply(401, Data("{}".utf8), for: request) }
+        let profile = await OAuthProfileClient(session: StubURLProtocol.session()).fetch(accessToken: "at")
+        XCTAssertNil(profile)
+    }
+
     func testParseCodexChatGPTWithAccount() {
         XCTAssertEqual(
             CLIAuthProbe.parseCodex("Logged in using ChatGPT - t***@example.com"),
