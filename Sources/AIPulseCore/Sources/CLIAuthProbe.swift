@@ -4,9 +4,17 @@ public struct CLIAuthProbe: Sendable {
     public static let searchPath = ["~/.local/bin", "~/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
     private let timeout: Duration
+    private let argumentsOverride: [String]?
+    private let resolveExecutable: @Sendable (String) -> URL?
 
-    public init(timeout: Duration = .seconds(10)) {
+    public init(
+        timeout: Duration = .seconds(10),
+        argumentsOverride: [String]? = nil,
+        resolveExecutable: (@Sendable (String) -> URL?)? = nil
+    ) {
         self.timeout = timeout
+        self.argumentsOverride = argumentsOverride
+        self.resolveExecutable = resolveExecutable ?? { Self.executable(named: $0) }
     }
 
     public func claude() async -> ProviderAuth {
@@ -74,42 +82,114 @@ public struct CLIAuthProbe: Sendable {
     }
 
     private func run(_ name: String, arguments: [String], mergeStderr: Bool) async -> Data? {
-        guard let executable = Self.executable(named: name) else {
+        guard let executable = resolveExecutable(name) else {
             return nil
         }
         let process = Process()
         let pipe = Pipe()
+        let state = RunState()
+        let handle = pipe.fileHandleForReading
         process.executableURL = executable
-        process.arguments = arguments
+        process.arguments = argumentsOverride ?? arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = mergeStderr ? pipe : FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        let handle = pipe.fileHandleForReading
-        let reader = Task.detached(priority: .utility) {
-            handle.readDataToEndOfFile()
+        handle.readabilityHandler = { readable in
+            let chunk = readable.availableData
+            if chunk.isEmpty {
+                readable.readabilityHandler = nil
+            } else {
+                state.append(chunk)
+            }
         }
         let limit = timeout
-        let watchdog = Task {
+        let launched = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            process.terminationHandler = { _ in
+                continuation.resume(returning: true)
+            }
             do {
-                try await Task.sleep(for: limit)
+                try process.run()
             } catch {
+                continuation.resume(returning: false)
                 return
             }
-            if process.isRunning {
+            try? pipe.fileHandleForWriting.close()
+            Task {
+                do {
+                    try await Task.sleep(for: limit)
+                } catch {
+                    return
+                }
+                guard process.isRunning else {
+                    return
+                }
+                state.markTimedOut()
                 process.terminate()
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
             }
         }
-        let data = await reader.value
-        watchdog.cancel()
-        process.waitUntilExit()
-        guard process.terminationReason == .exit else {
+        guard launched else {
+            handle.readabilityHandler = nil
+            try? handle.close()
             return nil
         }
+        handle.readabilityHandler = nil
+        state.drainPending(from: handle)
+        // Closing the read end is required: a child that outlives the CLI keeps the pipe open and would block the reader.
+        try? handle.close()
+        guard !state.timedOut, process.terminationReason == .exit else {
+            return nil
+        }
+        return state.output
+    }
+}
+
+private final class RunState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private var didTimeOut = false
+
+    var output: Data {
+        lock.lock()
+        defer { lock.unlock() }
         return data
+    }
+
+    var timedOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didTimeOut
+    }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        data.append(chunk)
+    }
+
+    func markTimedOut() {
+        lock.lock()
+        defer { lock.unlock() }
+        didTimeOut = true
+    }
+
+    func drainPending(from handle: FileHandle) {
+        let descriptor = handle.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        while poll(&poller, 1, 0) > 0 {
+            let count = read(descriptor, &chunk, chunk.count)
+            guard count > 0 else {
+                return
+            }
+            append(Data(chunk[0..<count]))
+        }
     }
 }

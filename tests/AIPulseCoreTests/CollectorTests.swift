@@ -422,4 +422,95 @@ final class CollectorTests: XCTestCase {
         XCTAssertEqual(refreshed?.claude, collectedReport.claude)
         XCTAssertEqual(store.load()?.limits, CollectorTests.refreshedLimits)
     }
+
+    func testStuckCollectDoesNotBlockNextCollect() async {
+        let entered = expectation(description: "first codexAuth call entered")
+        let gate = Locked<CheckedContinuation<Void, Never>?>(nil)
+        let calls = Locked(0)
+        var deps = dependencies(daily: { _, _ in CollectorTests.dailyUsage })
+        deps.codexAuth = {
+            let call = calls.mutate { (count: inout Int) -> Int in
+                count += 1
+                return count
+            }
+            if call == 1 {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    gate.value = continuation
+                    entered.fulfill()
+                }
+            }
+            return CollectorTests.codexAuth
+        }
+        let collector = Collector(dependencies: deps, store: store, periods: periods, stepDeadline: .milliseconds(300))
+        let stuck = Task { await collector.collect() }
+        await fulfillment(of: [entered], timeout: 5)
+
+        let second = await awaitWithin(3) { await collector.collect() }
+
+        XCTAssertEqual(
+            second?.claude.totals,
+            UsageTotals(tokens: TokenCounts(input: 1000, output: 200, cacheCreation: 3000, cacheRead: 10000), cost: 0.5)
+        )
+        XCTAssertEqual(store.load(), second)
+
+        gate.value?.resume()
+        let finished = await awaitWithin(5) { await stuck.value }
+
+        XCTAssertNotNil(finished)
+        XCTAssertEqual(store.load(), second)
+    }
+
+    func testStaleRunDoesNotClearNewerRunningCollect() async {
+        let enteredFirst = expectation(description: "first codexAuth call entered")
+        let enteredSecond = expectation(description: "second codexAuth call entered")
+        let gates = Locked<[CheckedContinuation<Void, Never>]>([])
+        let calls = Locked(0)
+        var deps = dependencies(daily: { _, _ in CollectorTests.dailyUsage })
+        deps.codexAuth = {
+            let call = calls.mutate { (count: inout Int) -> Int in
+                count += 1
+                return count
+            }
+            if call <= 2 {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    gates.mutate { $0.append(continuation) }
+                    (call == 1 ? enteredFirst : enteredSecond).fulfill()
+                }
+            }
+            return CollectorTests.codexAuth
+        }
+        let collector = Collector(dependencies: deps, store: store, periods: periods, stepDeadline: .seconds(1))
+
+        let first = Task { await collector.collect() }
+        await fulfillment(of: [enteredFirst], timeout: 5)
+        let second = Task { await collector.collect() }
+        await fulfillment(of: [enteredSecond], timeout: 5)
+
+        gates.value[0].resume()
+        let firstFinished = await awaitWithin(5) { await first.value }
+        XCTAssertNotNil(firstFinished)
+
+        let third = Task { await collector.collect() }
+        try? await Task.sleep(for: .milliseconds(100))
+        gates.value[1].resume()
+
+        let secondReport = await awaitWithin(5) { await second.value }
+        let thirdReport = await awaitWithin(5) { await third.value }
+
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertNotNil(secondReport)
+        XCTAssertEqual(thirdReport, secondReport)
+        XCTAssertEqual(store.load(), secondReport)
+    }
+
+    private func awaitWithin<T: Sendable>(_ seconds: TimeInterval, _ work: @escaping @Sendable () async -> T) async -> T? {
+        let box = Locked<T?>(nil)
+        let done = expectation(description: "work finished")
+        Task {
+            box.value = await work()
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: seconds)
+        return box.value
+    }
 }

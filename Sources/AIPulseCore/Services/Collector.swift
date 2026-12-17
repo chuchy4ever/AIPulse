@@ -89,33 +89,64 @@ public struct CollectorDependencies: Sendable {
     }
 }
 
+private final class DeadlineRace<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value?, Never>?
+
+    init(_ continuation: CheckedContinuation<Value?, Never>) {
+        self.continuation = continuation
+    }
+
+    func finish(_ value: Value?) {
+        let pending = lock.withLock { () -> CheckedContinuation<Value?, Never>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(returning: value)
+    }
+}
+
 public actor Collector {
     private let dependencies: CollectorDependencies
     private let store: ReportStore
     private let periods: Periods
     private let historyDays: Int
+    private let stepDeadline: Duration
     private var cached: UsageReport?
     private var queue: Task<Void, Never>?
-    private var collecting: Task<UsageReport, Never>?
+    private var collecting: (id: UUID, task: Task<UsageReport, Never>)?
     private var profile: (value: ClaudeProfile, fetchedAt: Date)?
+    private var generation = 0
 
-    public init(dependencies: CollectorDependencies, store: ReportStore, periods: Periods, historyDays: Int = 120) {
+    public init(
+        dependencies: CollectorDependencies,
+        store: ReportStore,
+        periods: Periods,
+        historyDays: Int = 120,
+        stepDeadline: Duration = .seconds(120)
+    ) {
         self.dependencies = dependencies
         self.store = store
         self.periods = periods
         self.historyDays = historyDays
+        self.stepDeadline = stepDeadline
     }
 
     public func collect() async -> UsageReport {
         if let running = collecting {
-            return await running.value
+            if let report = await Self.wait(for: running.task, atMost: stepDeadline) {
+                return report
+            }
+            collecting = nil
         }
+        let id = UUID()
         let task = enqueue {
             let report = await self.gather()
-            await self.finishCollect()
+            await self.finishCollect(id)
             return report
         }
-        collecting = task
+        collecting = (id, task)
         return await task.value
     }
 
@@ -135,10 +166,26 @@ public actor Collector {
         cached ?? store.load()
     }
 
+    private static func wait<T: Sendable>(for task: Task<T, Never>, atMost deadline: Duration) async -> T? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+            let race = DeadlineRace(continuation)
+            Task {
+                race.finish(await task.value)
+            }
+            Task {
+                try? await Task.sleep(for: deadline)
+                race.finish(nil)
+            }
+        }
+    }
+
     private func enqueue<T: Sendable>(_ work: @escaping @Sendable () async -> T) -> Task<T, Never> {
         let previous = queue
+        let deadline = stepDeadline
         let task = Task<T, Never> {
-            _ = await previous?.value
+            if let previous {
+                _ = await Self.wait(for: previous, atMost: deadline)
+            }
             return await work()
         }
         queue = Task {
@@ -147,8 +194,10 @@ public actor Collector {
         return task
     }
 
-    private func finishCollect() {
-        collecting = nil
+    private func finishCollect(_ id: UUID) {
+        if collecting?.id == id {
+            collecting = nil
+        }
     }
 
     private func performSignOut() async -> (report: UsageReport, removed: Bool) {
@@ -161,6 +210,8 @@ public actor Collector {
     }
 
     private func gather() async -> UsageReport {
+        generation += 1
+        let mine = generation
         let now = dependencies.now()
         let today = periods.dayKey(now)
         let since = periods.dayKey(now.addingTimeInterval(-TimeInterval(historyDays) * 86_400))
@@ -219,12 +270,14 @@ public actor Collector {
             auth: ["claude": claudeAuthState, "codex": codexAuthState],
             errors: errors
         )
-        do {
-            try store.save(report)
-        } catch {
-            report.errors.append(ReportError(source: "store", message: "\(error)"))
+        if mine == generation {
+            do {
+                try store.save(report)
+            } catch {
+                report.errors.append(ReportError(source: "store", message: "\(error)"))
+            }
+            cached = report
         }
-        cached = report
         return report
     }
 
@@ -252,6 +305,8 @@ public actor Collector {
     }
 
     private func refreshNow() async -> UsageReport? {
+        generation += 1
+        let mine = generation
         guard var report = latest() else {
             return nil
         }
@@ -263,12 +318,14 @@ public actor Collector {
             previous: report.auth["claude"]
         )
         report.generatedAt = Self.timestamp(dependencies.now())
-        do {
-            try store.save(report)
-        } catch {
-            report.errors.append(ReportError(source: "store", message: "\(error)"))
+        if mine == generation {
+            do {
+                try store.save(report)
+            } catch {
+                report.errors.append(ReportError(source: "store", message: "\(error)"))
+            }
+            cached = report
         }
-        cached = report
         return report
     }
 
